@@ -2,6 +2,7 @@
 talkgroups = []             # Talkgroups externos a monitorear (ej.)
 callsigns = []              # Indicativos específicos
 repeater =  []       # ID numérico de tu repetidora
+tg_estaticos = []    # Talkgroups FIJOS/ESTÁTICOS en tu repetidora (no avisan desconexión)
 noisy_calls = []            # Indicativos ignorados
 min_duration = 1            # Duración mínima para reportar actividad en TG externo
 tiempo_solicitud = 3        # Transmisión menor a este tiempo = "Pedido de conexión" (< 3s)
