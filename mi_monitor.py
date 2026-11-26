@@ -30,12 +30,13 @@ def enviar_telegram(mensaje):
         print(f"[Error de red Telegram] {e}", flush=True)
 
 def vigilar_timeouts():
-    print("⏱️ Vigilante de estados (Fin de QSO + Desconexión de TG) iniciado.", flush=True)
+    print("⏱️ Vigilante de estados (Estáticos + Dinámicos) iniciado.", flush=True)
     while True:
         sio.sleep(5)
         t_fin_qso = int(getattr(cfg, "tiempo_fin_qso", 180))
         t_perdida = int(getattr(cfg, "tiempo_perdida_tg", 600))
         t_cierre = t_perdida + 60
+        tgs_fijos = getattr(cfg, "tg_estaticos", [])
         ahora = int(time.time())
 
         ts_fin_qso = []
@@ -45,13 +46,19 @@ def vigilar_timeouts():
         for clave in list(estado_ts.keys()):
             info = estado_ts[clave]
             inactividad = ahora - info["ultima_actividad"]
+            es_estatico = info["tg"] in tgs_fijos
 
-            if inactividad >= t_cierre:
-                ts_liberados.append(estado_ts.pop(clave))
-
-            elif info["estado"] == "CONFIRMADO" and inactividad >= t_fin_qso:
-                info["estado"] = "QSO_FINALIZADO"
-                ts_fin_qso.append(dict(info))
+            # Si es TG estático: solo cierra el QSO y borra la sesión sin avisar desconexión
+            if es_estatico:
+                if inactividad >= t_fin_qso:
+                    ts_fin_qso.append(estado_ts.pop(clave))
+            else:
+                # Si es TG dinámico: aplica los 2 tiempos (Fin de QSO + Desconexión total)
+                if inactividad >= t_cierre:
+                    ts_liberados.append(estado_ts.pop(clave))
+                elif info["estado"] == "CONFIRMADO" and inactividad >= t_fin_qso:
+                    info["estado"] = "QSO_FINALIZADO"
+                    ts_fin_qso.append(dict(info))
 
         for clave in list(sesiones_tg_externo.keys()):
             sesion = sesiones_tg_externo[clave]
@@ -61,10 +68,11 @@ def vigilar_timeouts():
         for info in ts_fin_qso:
             hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
             lista_calls = ", ".join(info["participantes"])
+            estado_enlace = "TG estático permanece conectado" if info["tg"] in tgs_fijos else "TG dinámico aún enlazado"
             texto = (
-                f"⏸️ Actividad finalizada (TG aún enlazado)\n"
+                f"⏸️ Actividad finalizada ({estado_enlace})\n"
                 f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
-                f"📢 TG activo: {info['tg']} - {info['tg_nombre']}\n"
+                f"📢 TG: {info['tg']} - {info['tg_nombre']}\n"
                 f"👥 Participaron: {lista_calls} ({info['cambios']} cambios)\n"
                 f"🕒 Último PTT: {hora_fin} UTC"
             )
@@ -104,7 +112,7 @@ def connect():
 
     for rep in cfg.repeater:
         sio.emit("join", f"con_{rep}")
-        print(f"📡 Monitoreando repetidora ID {rep} (TS1 y TS2 libres al iniciar)", flush=True)
+        print(f"📡 Monitoreando repetidora ID {rep}", flush=True)
     for tg in cfg.talkgroups:
         sio.emit("join", f"dst_{tg}")
         print(f"📡 Monitoreando TG externo {tg}", flush=True)
@@ -153,29 +161,47 @@ def on_mqtt(data):
 
     t_solicitud = int(getattr(cfg, "tiempo_solicitud", 3))
     t_perdida = int(getattr(cfg, "tiempo_perdida_tg", 600))
+    tgs_fijos = getattr(cfg, "tg_estaticos", [])
 
     if rep_id in cfg.repeater:
         clave = f"rep_{rep_id}_ts{slot}"
         slot_txt = f"TS{slot}" if slot in (1, 2) else "Simplex"
         nombre_rep = rep_call if rep_call else f"ID {rep_id}"
+        es_estatico = tg in tgs_fijos
         accion_mensaje = None
 
         actual = estado_ts.get(clave)
         esta_libre = (actual is None) or ((ahora - actual["ultima_actividad"]) >= t_perdida)
 
         if esta_libre or actual["tg"] != tg:
-            nuevo_estado = "SOLICITADO" if duracion < t_solicitud else "CONFIRMADO"
-            estado_ts[clave] = {
-                "estado": nuevo_estado,
-                "tg": tg,
-                "tg_nombre": tg_nombre,
-                "rep_nombre": nombre_rep,
-                "slot_txt": slot_txt,
-                "ultima_actividad": ahora,
-                "participantes": [indicativo],
-                "cambios": 1
-            }
-            accion_mensaje = "PEDIDO" if nuevo_estado == "SOLICITADO" else "CONFIRMACION_INICIAL"
+            # Si el TG es estático y dura >= min_duration, entra directo como actividad iniciada
+            if es_estatico:
+                if duracion < cfg.min_duration:
+                    return
+                estado_ts[clave] = {
+                    "estado": "CONFIRMADO",
+                    "tg": tg,
+                    "tg_nombre": tg_nombre,
+                    "rep_nombre": nombre_rep,
+                    "slot_txt": slot_txt,
+                    "ultima_actividad": ahora,
+                    "participantes": [indicativo],
+                    "cambios": 1
+                }
+                accion_mensaje = "ESTATICO_INICIO"
+            else:
+                nuevo_estado = "SOLICITADO" if duracion < t_solicitud else "CONFIRMADO"
+                estado_ts[clave] = {
+                    "estado": nuevo_estado,
+                    "tg": tg,
+                    "tg_nombre": tg_nombre,
+                    "rep_nombre": nombre_rep,
+                    "slot_txt": slot_txt,
+                    "ultima_actividad": ahora,
+                    "participantes": [indicativo],
+                    "cambios": 1
+                }
+                accion_mensaje = "PEDIDO" if nuevo_estado == "SOLICITADO" else "CONFIRMACION_INICIAL"
         else:
             estado_previo = actual["estado"]
             actual["ultima_actividad"] = ahora
@@ -192,7 +218,7 @@ def on_mqtt(data):
 
         if accion_mensaje == "PEDIDO":
             texto = (
-                f"📡 Pedido de conexión a TG\n"
+                f"📡 Pedido de conexión a TG dinámico\n"
                 f"🗼 Repetidora: {nombre_rep} | 🔀 {slot_txt}\n"
                 f"📢 TG {tg} - {tg_nombre}\n"
                 f"👤 {indicativo} ({nombre})\n"
@@ -201,11 +227,12 @@ def on_mqtt(data):
             print(f"📡 Pedido de conexión: {indicativo} -> {nombre_rep} [{slot_txt}] TG {tg} ({duracion}s)", flush=True)
             enviar_telegram(texto)
 
-        elif accion_mensaje in ("CONFIRMACION", "CONFIRMACION_INICIAL", "REANUDACION"):
+        elif accion_mensaje in ("CONFIRMACION", "CONFIRMACION_INICIAL", "REANUDACION", "ESTATICO_INICIO"):
             titulos = {
-                "CONFIRMACION": "✅ Confirmación de actividad",
-                "CONFIRMACION_INICIAL": "🟢 Conexión y actividad iniciada",
-                "REANUDACION": "▶️ Actividad reanudada en TG enlazado"
+                "CONFIRMACION": "✅ Confirmación de actividad (TG dinámico)",
+                "CONFIRMACION_INICIAL": "🟢 Conexión y actividad iniciada (TG dinámico)",
+                "REANUDACION": "▶️ Actividad reanudada en TG enlazado",
+                "ESTATICO_INICIO": "🟢 Actividad iniciada (TG estático)"
             }
             texto = (
                 f"{titulos[accion_mensaje]}\n"
