@@ -1,12 +1,12 @@
 # Adaptar las variables a lo que necesite
 talkgroups = []             # Talkgroups externos a monitorear (ej.)
 callsigns = []              # Indicativos específicos
-repeater =         # ID numérico de tu repetidora
+repeater =  []       # ID numérico de tu repetidora
 noisy_calls = []            # Indicativos ignorados
-min_duration = 1            # Minimo de duración en segundos de un evento
-min_silence = 10            # Minimo tiempo de silenncio en segundos
-tiempo_solicitud = 3        # Segundos límite para "Pedido de conexión" (< 3s)
-tiempo_perdida_tg = 600     # Segundos de caída dinámica en BM (600 = 10 min)
+min_duration = 1            # Duración mínima para reportar actividad en TG externo
+tiempo_solicitud = 3        # Transmisión menor a este tiempo = "Pedido de conexión" (< 3s)
+tiempo_fin_qso = 300        # Silencio para dar por terminada la charla (300s = 5 min)
+tiempo_perdida_tg = 600     # Tiempo en que se estima la desconexion de un TG dinamico
 verbose = True
 
 telegram = True
