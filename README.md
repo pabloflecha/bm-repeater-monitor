@@ -1,4 +1,3 @@
-# bm-repeater-monitor
 # 📻 Monitor Inteligente de Repetidora DMR (BrandMeister -> Telegram)
 
 Script en Python diseñado para correr en Raspberry Pi que monitorea en tiempo real el tráfico de repetidoras, hotspots y Talkgroups en la red **BrandMeister**, enviando notificaciones inteligentes a **Telegram** (chat privado o grupo).
@@ -49,7 +48,7 @@ nano config.py
 ```
 
 #### Variables principales en `config.py`:
-* `repeater`: Lista con el ID numérico de tu repetidora o hotspot (ej. `[748101]`).
+* `repeater`: Lista con el ID numérico de tu repetidora o hotspot (ej. `[748021]`).
 * `tg_estaticos`: Lista de TGs fijos que no deben reportar desconexión (ej. `[748021]`).
 * `talkgroups`: Lista de TGs externos a vigilar si la repetidora está desconectada.
 * `tiempo_solicitud`: Segundos límite para clasificar un toque como pedido de conexión (por defecto `3`).
@@ -72,7 +71,7 @@ sudo nano /etc/systemd/system/mi_monitor.service
 ```
 
 ### 2. Pegar la configuración del servicio
-*(Ajusta `User` y las rutas si tu usuario no es `flecha`)*:
+*(Reemplaza `user` por el nombre de tu usuario en la Raspberry Pi)*:
 
 ```ini
 [Unit]
@@ -81,9 +80,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=flecha
-WorkingDirectory=/home/flecha/bm_monitor
-ExecStart=/usr/bin/python3 /home/flecha/bm_monitor/mi_monitor.py
+User=user
+WorkingDirectory=/home/user/bm_monitor
+ExecStart=/usr/bin/python3 /home/user/bm_monitor/mi_monitor.py
 Restart=always
 RestartSec=10
 
