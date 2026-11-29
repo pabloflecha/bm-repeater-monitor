@@ -13,6 +13,45 @@ sesiones_tg_externo = {}
 paquetes_vistos = deque(maxlen=200)
 vigilante_iniciado = False
 
+
+def rssi_a_escala_s(rssi):
+    try:
+        val = float(rssi)
+    except (TypeError, ValueError):
+        return None
+
+    s9_dbm = float(getattr(cfg, "s9_dbm", -73.0))
+    if val >= s9_dbm:
+        plus = int(round(val - s9_dbm))
+        return "S9" if plus == 0 else f"S9+{plus}dB"
+
+    s_val = 9 - int((s9_dbm - val) // 6)
+    s_val = max(1, min(9, s_val))
+    return f"S{s_val}"
+
+
+def formatear_rf(llamada):
+    rssi = llamada.get("RSSI")
+    ber = llamada.get("BER")
+
+    partes = []
+    if rssi is not None and rssi != 0:
+        s_txt = rssi_a_escala_s(rssi)
+        if s_txt:
+            partes.append(f"Señal: {s_txt} ({rssi} dBm)")
+        else:
+            partes.append(f"RSSI: {rssi} dBm")
+    if ber is not None and (rssi not in (None, 0) or ber != 0):
+        partes.append(f"BER: {ber}%")
+
+    return " | ".join(partes)
+
+
+def formatear_usuario(indicativo, nombre, rf_txt=""):
+    base = f"{indicativo} ({nombre})" if nombre else indicativo
+    return f"{base} | {rf_txt}" if rf_txt else base
+
+
 def enviar_telegram(mensaje):
     if not cfg.telegram:
         return
@@ -28,6 +67,7 @@ def enviar_telegram(mensaje):
             print(f"[Error Telegram] {r.status_code}: {r.text}", flush=True)
     except Exception as e:
         print(f"[Error de red Telegram] {e}", flush=True)
+
 
 def vigilar_timeouts():
     print("⏱️ Vigilante de estados (Estáticos + Dinámicos) iniciado.", flush=True)
@@ -68,12 +108,15 @@ def vigilar_timeouts():
         for info in ts_fin_qso:
             hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
             lista_calls = ", ".join(info["participantes"])
+            rf_ultimo = info.get("ultimo_rf", "")
+            rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
             estado_enlace = "TG estático permanece conectado" if info["tg"] in tgs_fijos else "TG dinámico aún enlazado"
             texto = (
                 f"⏸️ Actividad finalizada ({estado_enlace})\n"
                 f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
                 f"📢 TG: {info['tg']} - {info['tg_nombre']}\n"
                 f"👥 Participaron: {lista_calls} ({info['cambios']} cambios)\n"
+                f"{rf_linea}"
                 f"🕒 Último PTT: {hora_fin} UTC"
             )
             print(f"⏸️ Fin de QSO en {info['rep_nombre']} [{info['slot_txt']}] TG {info['tg']}", flush=True)
@@ -82,11 +125,14 @@ def vigilar_timeouts():
         for info in ts_liberados:
             hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
             lista_calls = ", ".join(info["participantes"])
+            rf_ultimo = info.get("ultimo_rf", "")
+            rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
             texto = (
                 f"🔌 Conexión finalizada con TG (Canal libre)\n"
                 f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
                 f"📢 TG liberado: {info['tg']} - {info['tg_nombre']}\n"
                 f"👥 Resumen total: {lista_calls} ({info['cambios']} cambios)\n"
+                f"{rf_linea}"
                 f"🕒 Último PTT: {hora_fin} UTC"
             )
             print(f"🔌 {info['rep_nombre']} [{info['slot_txt']}] liberó TG {info['tg']}", flush=True)
@@ -95,13 +141,18 @@ def vigilar_timeouts():
         for sesion in tgs_cerrados:
             hora_fin = datetime.fromtimestamp(sesion["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
             lista_calls = ", ".join(sesion["participantes"])
+            rf_ultimo = sesion.get("ultimo_rf", "")
+            rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
             texto = (
                 f"🏁 Fin de actividad en TG externo\n"
                 f"📢 TG {sesion['tg']} - {sesion['tg_nombre']}\n"
                 f"👥 Participaron: {lista_calls}\n"
+                f"{rf_linea}"
                 f"🕒 Último PTT: {hora_fin} UTC"
             )
             enviar_telegram(texto)
+
+
 @sio.event
 def connect():
     global vigilante_iniciado
@@ -117,9 +168,11 @@ def connect():
         sio.emit("join", f"dst_{tg}")
         print(f"📡 Monitoreando TG externo {tg}", flush=True)
 
+
 @sio.event
 def disconnect():
     print("⚠️ Desconectado de BrandMeister. Reintentando...", flush=True)
+
 
 @sio.on("mqtt")
 def on_mqtt(data):
@@ -158,6 +211,8 @@ def on_mqtt(data):
 
     duracion = max(0, fin - inicio)
     hora_utc = datetime.fromtimestamp(inicio, tz=timezone.utc).strftime("%H:%M:%S")
+    rf_txt = formatear_rf(llamada)
+    usuario_txt = formatear_usuario(indicativo, nombre, rf_txt)
 
     t_solicitud = int(getattr(cfg, "tiempo_solicitud", 3))
     t_perdida = int(getattr(cfg, "tiempo_perdida_tg", 600))
@@ -186,7 +241,8 @@ def on_mqtt(data):
                     "slot_txt": slot_txt,
                     "ultima_actividad": ahora,
                     "participantes": [indicativo],
-                    "cambios": 1
+                    "cambios": 1,
+                    "ultimo_rf": rf_txt
                 }
                 accion_mensaje = "ESTATICO_INICIO"
             else:
@@ -199,13 +255,16 @@ def on_mqtt(data):
                     "slot_txt": slot_txt,
                     "ultima_actividad": ahora,
                     "participantes": [indicativo],
-                    "cambios": 1
+                    "cambios": 1,
+                    "ultimo_rf": rf_txt
                 }
                 accion_mensaje = "PEDIDO" if nuevo_estado == "SOLICITADO" else "CONFIRMACION_INICIAL"
         else:
             estado_previo = actual["estado"]
             actual["ultima_actividad"] = ahora
             actual["cambios"] += 1
+            if rf_txt:
+                actual["ultimo_rf"] = rf_txt
             if indicativo not in actual["participantes"]:
                 actual["participantes"].append(indicativo)
 
@@ -221,7 +280,7 @@ def on_mqtt(data):
                 f"📡 Pedido de conexión a TG dinámico\n"
                 f"🗼 Repetidora: {nombre_rep} | 🔀 {slot_txt}\n"
                 f"📢 TG {tg} - {tg_nombre}\n"
-                f"👤 {indicativo} ({nombre})\n"
+                f"👤 {usuario_txt}\n"
                 f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
             )
             print(f"📡 Pedido de conexión: {indicativo} -> {nombre_rep} [{slot_txt}] TG {tg} ({duracion}s)", flush=True)
@@ -238,14 +297,15 @@ def on_mqtt(data):
                 f"{titulos[accion_mensaje]}\n"
                 f"🗼 Repetidora: {nombre_rep} | 🔀 {slot_txt}\n"
                 f"📢 TG {tg} - {tg_nombre}\n"
-                f"👤 {indicativo} ({nombre})\n"
+                f"👤 {usuario_txt}\n"
                 f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
             )
             print(f"✅ {titulos[accion_mensaje]}: {indicativo} -> {nombre_rep} [{slot_txt}] TG {tg}", flush=True)
             enviar_telegram(texto)
 
         elif cfg.verbose:
-            print(f"🎙️ Tráfico en {nombre_rep} [{slot_txt}] TG {tg}: {indicativo} ({duracion}s)", flush=True)
+            rf_log = f" [{rf_txt}]" if rf_txt else ""
+            print(f"🎙️ Tráfico en {nombre_rep} [{slot_txt}] TG {tg}: {indicativo} ({duracion}s){rf_log}", flush=True)
         return
 
     if tg in cfg.talkgroups and duracion >= cfg.min_duration:
@@ -257,10 +317,13 @@ def on_mqtt(data):
                 "tg": tg,
                 "tg_nombre": tg_nombre,
                 "ultima_actividad": ahora,
-                "participantes": [indicativo]
+                "participantes": [indicativo],
+                "ultimo_rf": rf_txt
             }
         else:
             sesiones_tg_externo[clave_tg]["ultima_actividad"] = ahora
+            if rf_txt:
+                sesiones_tg_externo[clave_tg]["ultimo_rf"] = rf_txt
             if indicativo not in sesiones_tg_externo[clave_tg]["participantes"]:
                 sesiones_tg_externo[clave_tg]["participantes"].append(indicativo)
 
@@ -268,11 +331,12 @@ def on_mqtt(data):
             texto = (
                 f"📻 Actividad en TG (Repetidora desconectada)\n"
                 f"📢 TG {tg} - {tg_nombre}\n"
-                f"👤 {indicativo} ({nombre})\n"
+                f"👤 {usuario_txt}\n"
                 f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
             )
             print(f"🔔 Actividad externa en TG {tg}: {indicativo}", flush=True)
             enviar_telegram(texto)
+
 
 if __name__ == "__main__":
     print("🚀 Iniciando monitor inteligente de estado de repetidora...", flush=True)
