@@ -1,5 +1,3 @@
-cd /home/flecha/bm_monitor
-cat << 'EOF' > config.example.py
 # ==============================================================================
 # PLANTILLA DE CONFIGURACIÓN - MONITOR DE REPETIDORA BRANDMEISTER
 # Renombra o copia este archivo como "config.py" y completa tus datos reales.
@@ -11,10 +9,15 @@ cat << 'EOF' > config.example.py
 repeater = []
 
 # Lista de TGs externos a monitorear incluso cuando tu repetidora no esté conectada (ej: [748, 722])
+# IMPORTANTE: No incluyas aquí TGs locales como el 9.
 talkgroups = []
 
 # Lista de TGs fijos/estáticos configurados en tu repetidora (no generan aviso de desconexión)
 tg_estaticos = []
+
+# Lista de TGs estrictamente locales (por defecto [9]).
+# Solo se monitorean en RF de tu repetidora; nunca se suscriben ni se reportan por internet.
+tg_locales = [9]
 
 # Lista de indicativos a ignorar (ej: balizas, pruebas automáticas o tráfico no deseado: ["CX9TEST"])
 noisy_calls = []
@@ -22,7 +25,7 @@ noisy_calls = []
 
 # --- TIEMPOS Y FILTROS DE ACTIVIDAD ---
 
-# Duración mínima en segundos de un PTT para ser tomado en cuenta en TGs estáticos o externos
+# Duración mínima en segundos de un PTT para ser tomado en cuenta en TGs estáticos, locales o externos
 min_duration = 2
 
 # Segundos mínimos de PTT para considerar que un TG dinámico quedó confirmado y no fue solo un toque
@@ -55,4 +58,3 @@ telegram_api_id = ""
 
 # Token del Bot entregado por @BotFather (ej: "123456789:ABCdefGHIjklMNOpqrSTUvwxYZ")
 telegram_api_hash = ""
-EOF

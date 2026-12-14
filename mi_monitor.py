@@ -82,7 +82,14 @@ def enviar_telegram(mensaje):
 
 
 def suscribir_tg_dinamico(tg):
-    if tg <= 0 or tg == 4000 or tg in cfg.talkgroups or tg in getattr(cfg, "tg_estaticos", []):
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+    if (
+        tg <= 0
+        or tg == 4000
+        or tg in tgs_locales
+        or tg in cfg.talkgroups
+        or tg in getattr(cfg, "tg_estaticos", [])
+    ):
         return
     if tg not in tgs_dinamicos_activos:
         tgs_dinamicos_activos.add(tg)
@@ -107,13 +114,14 @@ def desuscribir_tg_dinamico_si_libre(tg):
 
 
 def vigilar_timeouts():
-    print("⏱️ Vigilante de estados (Estáticos + Dinámicos) iniciado.", flush=True)
+    print("⏱️ Vigilante de estados (Estáticos + Dinámicos + Locales) iniciado.", flush=True)
     while True:
         sio.sleep(5)
         t_fin_qso = int(getattr(cfg, "tiempo_fin_qso", 180))
         t_perdida = int(getattr(cfg, "tiempo_perdida_tg", 600))
         t_cierre = t_perdida + 60
         tgs_fijos = getattr(cfg, "tg_estaticos", [])
+        tgs_locales = getattr(cfg, "tg_locales", [9])
         ahora = int(time.time())
 
         ts_fin_qso = []
@@ -124,9 +132,9 @@ def vigilar_timeouts():
             info = estado_ts[clave]
             inactividad_rf = ahora - info["ultima_actividad_rf"]
             inactividad_total = ahora - info["ultima_actividad"]
-            es_estatico = info["tg"] in tgs_fijos
+            es_sin_desconexion = (info["tg"] in tgs_fijos) or (info["tg"] in tgs_locales)
 
-            if es_estatico:
+            if es_sin_desconexion:
                 if inactividad_total >= t_fin_qso:
                     ts_fin_qso.append(estado_ts.pop(clave))
             else:
@@ -148,7 +156,12 @@ def vigilar_timeouts():
             lista_calls = ", ".join(info["participantes"])
             rf_ultimo = info.get("ultimo_rf", "")
             rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
-            estado_enlace = "TG estático permanece conectado" if info["tg"] in tgs_fijos else "TG dinámico aún enlazado"
+            if info["tg"] in tgs_locales:
+                estado_enlace = "TG local (solo RF)"
+            elif info["tg"] in tgs_fijos:
+                estado_enlace = "TG estático permanece conectado"
+            else:
+                estado_enlace = "TG dinámico aún enlazado"
             texto = (
                 f"⏸️ Actividad finalizada ({estado_enlace})\n"
                 f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
@@ -199,13 +212,20 @@ def connect():
         sio.start_background_task(vigilar_timeouts)
         vigilante_iniciado = True
 
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+
     for rep in cfg.repeater:
         sio.emit("join", f"con_{rep}")
         print(f"📡 Monitoreando repetidora ID {rep}", flush=True)
     for tg in cfg.talkgroups:
+        if tg in tgs_locales:
+            print(f"⚠️ TG {tg} está en tg_locales; se omite monitoreo global por internet.", flush=True)
+            continue
         sio.emit("join", f"dst_{tg}")
         print(f"📡 Monitoreando TG externo {tg}", flush=True)
     for tg_din in list(tgs_dinamicos_activos):
+        if tg_din in tgs_locales:
+            continue
         sio.emit("join", f"dst_{tg_din}")
         print(f"📡 Re-suscrito a TG dinámico activo {tg_din}", flush=True)
 
@@ -275,6 +295,7 @@ def on_mqtt(data):
     t_solicitud = int(getattr(cfg, "tiempo_solicitud", 3))
     t_perdida = int(getattr(cfg, "tiempo_perdida_tg", 600))
     tgs_fijos = getattr(cfg, "tg_estaticos", [])
+    tgs_locales = getattr(cfg, "tg_locales", [9])
 
     # 1. Tráfico originado en nuestra repetidora (RF)
     if rep_id in cfg.repeater:
@@ -285,7 +306,7 @@ def on_mqtt(data):
         # Manejo de desconexión explícita con TG 4000
         if tg == 4000:
             actual = estado_ts.pop(clave, None)
-            if actual and actual["tg"] not in tgs_fijos:
+            if actual and actual["tg"] not in tgs_fijos and actual["tg"] not in tgs_locales:
                 tg_anterior = actual["tg"]
                 desuscribir_tg_dinamico_si_libre(tg_anterior)
                 lista_calls = ", ".join(actual["participantes"])
@@ -307,18 +328,19 @@ def on_mqtt(data):
             return
 
         es_estatico = tg in tgs_fijos
+        es_local = tg in tgs_locales
         accion_mensaje = None
 
         actual = estado_ts.get(clave)
         esta_libre = (actual is None) or ((ahora - actual["ultima_actividad_rf"]) >= t_perdida)
 
         if esta_libre or actual["tg"] != tg:
-            if actual and actual["tg"] != tg and actual["tg"] not in tgs_fijos:
+            if actual and actual["tg"] != tg and actual["tg"] not in tgs_fijos and actual["tg"] not in tgs_locales:
                 tg_previo = actual["tg"]
                 estado_ts.pop(clave, None)
                 desuscribir_tg_dinamico_si_libre(tg_previo)
 
-            if es_estatico:
+            if es_estatico or es_local:
                 if duracion < cfg.min_duration:
                     return
                 estado_ts[clave] = {
@@ -334,7 +356,7 @@ def on_mqtt(data):
                     "ultimo_rf": rf_txt,
                     "aviso_internet_enviado": False
                 }
-                accion_mensaje = "ESTATICO_INICIO"
+                accion_mensaje = "LOCAL_INICIO" if es_local else "ESTATICO_INICIO"
             else:
                 nuevo_estado = "SOLICITADO" if duracion < t_solicitud else "CONFIRMADO"
                 estado_ts[clave] = {
@@ -381,12 +403,13 @@ def on_mqtt(data):
             print(f"📡 Pedido de conexión: {indicativo} -> {nombre_rep} [{slot_txt}] TG {tg} ({duracion}s)", flush=True)
             enviar_telegram(texto)
 
-        elif accion_mensaje in ("CONFIRMACION", "CONFIRMACION_INICIAL", "REANUDACION", "ESTATICO_INICIO"):
+        elif accion_mensaje in ("CONFIRMACION", "CONFIRMACION_INICIAL", "REANUDACION", "ESTATICO_INICIO", "LOCAL_INICIO"):
             titulos = {
                 "CONFIRMACION": "✅ Confirmación de actividad (TG dinámico)",
                 "CONFIRMACION_INICIAL": "🟢 Conexión y actividad iniciada (TG dinámico)",
                 "REANUDACION": "▶️ Actividad reanudada en TG enlazado",
-                "ESTATICO_INICIO": "🟢 Actividad iniciada (TG estático)"
+                "ESTATICO_INICIO": "🟢 Actividad iniciada (TG estático)",
+                "LOCAL_INICIO": "🟢 Actividad iniciada (TG local)"
             }
             texto = (
                 f"{titulos[accion_mensaje]}\n"
@@ -401,6 +424,10 @@ def on_mqtt(data):
         elif cfg.verbose:
             rf_log = f" [{rf_txt}]" if rf_txt else ""
             print(f"🎙️ Tráfico en {nombre_rep} [{slot_txt}] TG {tg}: {indicativo} ({duracion}s){rf_log}", flush=True)
+        return
+
+    # Ignorar cualquier tráfico de internet en TGs estrictamente locales
+    if tg in tgs_locales:
         return
 
     # 2. Tráfico entrante desde internet hacia un TG dinámico actualmente enlazado en la repetidora
