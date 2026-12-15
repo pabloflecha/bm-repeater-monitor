@@ -1,0 +1,511 @@
+import json
+import os
+import sqlite3
+import time
+
+try:
+    import config as cfg
+except ImportError:
+    cfg = None
+
+
+def obtener_ruta_db():
+    if cfg is not None and getattr(cfg, "db_path", None):
+        return cfg.db_path
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor.db")
+
+
+def _conectar():
+    conn = sqlite3.connect(obtener_ruta_db(), timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+def inicializar_db():
+    with _conectar() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS estado_vivo (
+                clave TEXT PRIMARY KEY,
+                tipo TEXT NOT NULL,
+                rep_id INTEGER DEFAULT 0,
+                rep_nombre TEXT DEFAULT '',
+                slot INTEGER DEFAULT 0,
+                slot_txt TEXT DEFAULT '',
+                tg INTEGER DEFAULT 0,
+                tg_nombre TEXT DEFAULT '',
+                tg_tipo TEXT DEFAULT '',
+                estado TEXT DEFAULT 'LIBRE',
+                tx_activo INTEGER DEFAULT 0,
+                tx_indicativo TEXT DEFAULT '',
+                tx_nombre TEXT DEFAULT '',
+                tx_origen TEXT DEFAULT '',
+                tx_inicio INTEGER DEFAULT 0,
+                participantes_json TEXT DEFAULT '[]',
+                cambios INTEGER DEFAULT 0,
+                ultimo_rf TEXT DEFAULT '',
+                ultima_actividad INTEGER DEFAULT 0,
+                actualizado_en INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS historico_qso (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_fin INTEGER NOT NULL,
+                hora_utc TEXT NOT NULL,
+                tipo_evento TEXT NOT NULL,
+                rep_nombre TEXT DEFAULT '',
+                slot_txt TEXT DEFAULT '',
+                tg INTEGER DEFAULT 0,
+                tg_nombre TEXT DEFAULT '',
+                participantes_json TEXT DEFAULT '[]',
+                cambios INTEGER DEFAULT 0,
+                ultimo_rf TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_historico_ts
+            ON historico_qso (timestamp_fin DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS estado_sistema (
+                clave TEXT PRIMARY KEY,
+                valor_json TEXT NOT NULL,
+                actualizado_en INTEGER NOT NULL
+            )
+            """
+        )
+
+
+def actualizar_estado_bm(
+    en_falla,
+    lag_segundos=0,
+    max_lag_segundos=60,
+    falla_desde=0,
+    ultimo_detalle="",
+    paquetes_demorados=0,
+):
+    ahora = int(time.time())
+    payload = {
+        "en_falla": bool(en_falla),
+        "lag_segundos": int(lag_segundos or 0),
+        "max_lag_segundos": int(max_lag_segundos or 60),
+        "falla_desde": int(falla_desde or 0),
+        "ultimo_detalle": str(ultimo_detalle or ""),
+        "paquetes_demorados": int(paquetes_demorados or 0),
+        "actualizado_en": ahora,
+    }
+    with _conectar() as conn:
+        conn.execute(
+            """
+            INSERT INTO estado_sistema (clave, valor_json, actualizado_en)
+            VALUES ('bm_status', ?, ?)
+            ON CONFLICT(clave) DO UPDATE SET
+                valor_json = excluded.valor_json,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (json.dumps(payload, ensure_ascii=False), ahora),
+        )
+
+
+def obtener_estado_bm():
+    default_max = int(getattr(cfg, "max_lag_segundos", 60)) if cfg is not None else 60
+    defecto = {
+        "en_falla": False,
+        "lag_segundos": 0,
+        "max_lag_segundos": default_max,
+        "falla_desde": 0,
+        "ultimo_detalle": "",
+        "paquetes_demorados": 0,
+        "actualizado_en": 0,
+    }
+    try:
+        with _conectar() as conn:
+            fila = conn.execute(
+                "SELECT valor_json, actualizado_en FROM estado_sistema WHERE clave = 'bm_status'"
+            ).fetchone()
+        if not fila:
+            return defecto
+        datos = json.loads(fila["valor_json"] or "{}")
+        defecto.update(datos)
+        defecto["actualizado_en"] = fila["actualizado_en"]
+        return defecto
+    except Exception:
+        return defecto
+
+
+def inicializar_slots_repetidora(repeater_ids):
+    ahora = int(time.time())
+    with _conectar() as conn:
+        for rep_id in repeater_ids:
+            for slot in (1, 2):
+                clave = f"rep_{rep_id}_ts{slot}"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO estado_vivo (
+                        clave, tipo, rep_id, rep_nombre, slot, slot_txt,
+                        estado, actualizado_en
+                    ) VALUES (?, 'slot', ?, ?, ?, ?, 'LIBRE', ?)
+                    """,
+                    (clave, int(rep_id), f"ID {rep_id}", slot, f"TS{slot}", ahora),
+                )
+
+
+def registrar_tx_inicio(
+    clave,
+    tipo,
+    rep_id,
+    rep_nombre,
+    slot,
+    slot_txt,
+    tg,
+    tg_nombre,
+    tg_tipo,
+    tx_indicativo,
+    tx_nombre,
+    tx_origen,
+    tx_inicio,
+):
+    ahora = int(time.time())
+    with _conectar() as conn:
+        fila = conn.execute(
+            "SELECT tg, estado, participantes_json, cambios, ultimo_rf, ultima_actividad FROM estado_vivo WHERE clave = ?",
+            (clave,),
+        ).fetchone()
+
+        if fila and fila["tg"] == tg and fila["estado"] != "LIBRE":
+            try:
+                participantes = json.loads(fila["participantes_json"] or "[]")
+            except Exception:
+                participantes = []
+            estado = fila["estado"]
+            cambios = fila["cambios"] or 0
+            ultimo_rf = fila["ultimo_rf"] or ""
+            ultima_actividad = fila["ultima_actividad"] or ahora
+        else:
+            participantes = []
+            estado = "EN_TX"
+            cambios = 0
+            ultimo_rf = ""
+            ultima_actividad = ahora
+
+        etiqueta = f"{tx_indicativo} (net)" if (tx_origen == "NET" and tipo == "slot") else tx_indicativo
+        if tx_indicativo and tx_indicativo not in participantes and etiqueta not in participantes:
+            participantes.append(etiqueta)
+
+        conn.execute(
+            """
+            INSERT INTO estado_vivo (
+                clave, tipo, rep_id, rep_nombre, slot, slot_txt,
+                tg, tg_nombre, tg_tipo, estado,
+                tx_activo, tx_indicativo, tx_nombre, tx_origen, tx_inicio,
+                participantes_json, cambios, ultimo_rf, ultima_actividad, actualizado_en
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(clave) DO UPDATE SET
+                tipo = excluded.tipo,
+                rep_id = excluded.rep_id,
+                rep_nombre = excluded.rep_nombre,
+                slot = excluded.slot,
+                slot_txt = excluded.slot_txt,
+                tg = excluded.tg,
+                tg_nombre = CASE WHEN excluded.tg_nombre != '' THEN excluded.tg_nombre ELSE estado_vivo.tg_nombre END,
+                tg_tipo = excluded.tg_tipo,
+                estado = excluded.estado,
+                tx_activo = 1,
+                tx_indicativo = excluded.tx_indicativo,
+                tx_nombre = excluded.tx_nombre,
+                tx_origen = excluded.tx_origen,
+                tx_inicio = excluded.tx_inicio,
+                participantes_json = excluded.participantes_json,
+                cambios = excluded.cambios,
+                ultimo_rf = excluded.ultimo_rf,
+                ultima_actividad = excluded.ultima_actividad,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (
+                clave,
+                tipo,
+                int(rep_id or 0),
+                rep_nombre or "",
+                int(slot or 0),
+                slot_txt or "",
+                int(tg or 0),
+                tg_nombre or "",
+                tg_tipo or "",
+                estado,
+                tx_indicativo or "",
+                tx_nombre or "",
+                tx_origen or "",
+                int(tx_inicio or ahora),
+                json.dumps(participantes, ensure_ascii=False),
+                int(cambios),
+                ultimo_rf,
+                int(ultima_actividad),
+                ahora,
+            ),
+        )
+
+
+def detener_tx(clave):
+    ahora = int(time.time())
+    with _conectar() as conn:
+        fila = conn.execute(
+            "SELECT estado FROM estado_vivo WHERE clave = ?", (clave,)
+        ).fetchone()
+        if not fila:
+            return
+        nuevo_estado = "LIBRE" if fila["estado"] == "EN_TX" else fila["estado"]
+        conn.execute(
+            """
+            UPDATE estado_vivo
+            SET tx_activo = 0,
+                tx_indicativo = '',
+                tx_nombre = '',
+                tx_origen = '',
+                tx_inicio = 0,
+                estado = ?,
+                actualizado_en = ?
+            WHERE clave = ?
+            """,
+            (nuevo_estado, ahora, clave),
+        )
+
+
+def sincronizar_estado_vivo(
+    clave,
+    tipo,
+    rep_id,
+    rep_nombre,
+    slot,
+    slot_txt,
+    tg,
+    tg_nombre,
+    tg_tipo,
+    estado,
+    participantes,
+    cambios,
+    ultimo_rf,
+    ultima_actividad,
+):
+    ahora = int(time.time())
+    with _conectar() as conn:
+        conn.execute(
+            """
+            INSERT INTO estado_vivo (
+                clave, tipo, rep_id, rep_nombre, slot, slot_txt,
+                tg, tg_nombre, tg_tipo, estado,
+                tx_activo, tx_indicativo, tx_nombre, tx_origen, tx_inicio,
+                participantes_json, cambios, ultimo_rf, ultima_actividad, actualizado_en
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', 0, ?, ?, ?, ?, ?)
+            ON CONFLICT(clave) DO UPDATE SET
+                tipo = excluded.tipo,
+                rep_id = excluded.rep_id,
+                rep_nombre = excluded.rep_nombre,
+                slot = excluded.slot,
+                slot_txt = excluded.slot_txt,
+                tg = excluded.tg,
+                tg_nombre = CASE WHEN excluded.tg_nombre != '' THEN excluded.tg_nombre ELSE estado_vivo.tg_nombre END,
+                tg_tipo = excluded.tg_tipo,
+                estado = excluded.estado,
+                tx_activo = 0,
+                tx_indicativo = '',
+                tx_nombre = '',
+                tx_origen = '',
+                tx_inicio = 0,
+                participantes_json = excluded.participantes_json,
+                cambios = excluded.cambios,
+                ultimo_rf = excluded.ultimo_rf,
+                ultima_actividad = excluded.ultima_actividad,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (
+                clave,
+                tipo,
+                int(rep_id or 0),
+                rep_nombre or "",
+                int(slot or 0),
+                slot_txt or "",
+                int(tg or 0),
+                tg_nombre or "",
+                tg_tipo or "",
+                estado or "CONFIRMADO",
+                json.dumps(list(participantes or []), ensure_ascii=False),
+                int(cambios or 0),
+                ultimo_rf or "",
+                int(ultima_actividad or ahora),
+                ahora,
+            ),
+        )
+
+
+def marcar_slot_libre(clave, rep_id=0, rep_nombre="", slot=0, slot_txt=""):
+    ahora = int(time.time())
+    with _conectar() as conn:
+        conn.execute(
+            """
+            INSERT INTO estado_vivo (
+                clave, tipo, rep_id, rep_nombre, slot, slot_txt,
+                tg, tg_nombre, tg_tipo, estado,
+                tx_activo, tx_indicativo, tx_nombre, tx_origen, tx_inicio,
+                participantes_json, cambios, ultimo_rf, ultima_actividad, actualizado_en
+            ) VALUES (?, 'slot', ?, ?, ?, ?, 0, '', '', 'LIBRE', 0, '', '', '', 0, '[]', 0, '', ?, ?)
+            ON CONFLICT(clave) DO UPDATE SET
+                rep_nombre = CASE WHEN excluded.rep_nombre != '' THEN excluded.rep_nombre ELSE estado_vivo.rep_nombre END,
+                tg = 0,
+                tg_nombre = '',
+                tg_tipo = '',
+                estado = 'LIBRE',
+                tx_activo = 0,
+                tx_indicativo = '',
+                tx_nombre = '',
+                tx_origen = '',
+                tx_inicio = 0,
+                participantes_json = '[]',
+                cambios = 0,
+                ultimo_rf = '',
+                ultima_actividad = excluded.ultima_actividad,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (clave, int(rep_id or 0), rep_nombre or "", int(slot or 0), slot_txt or "", ahora, ahora),
+        )
+
+
+def eliminar_tg_externo_vivo(clave):
+    with _conectar() as conn:
+        conn.execute("DELETE FROM estado_vivo WHERE clave = ?", (clave,))
+
+
+def limpiar_tx_colgados(max_segundos=180):
+    limite = int(time.time()) - int(max_segundos)
+    with _conectar() as conn:
+        conn.execute(
+            """
+            UPDATE estado_vivo
+            SET tx_activo = 0,
+                tx_indicativo = '',
+                tx_nombre = '',
+                tx_origen = '',
+                tx_inicio = 0,
+                estado = CASE WHEN estado = 'EN_TX' THEN 'LIBRE' ELSE estado END
+            WHERE tx_activo = 1 AND tx_inicio > 0 AND tx_inicio < ?
+            """,
+            (limite,),
+        )
+
+
+def purgar_historico(horas=48):
+    limite = int(time.time()) - int(horas * 3600)
+    with _conectar() as conn:
+        conn.execute("DELETE FROM historico_qso WHERE timestamp_fin < ?", (limite,))
+
+
+def guardar_resumen_qso(
+    timestamp_fin,
+    hora_utc,
+    tipo_evento,
+    rep_nombre,
+    slot_txt,
+    tg,
+    tg_nombre,
+    participantes,
+    cambios,
+    ultimo_rf,
+    retencion_horas=48,
+):
+    with _conectar() as conn:
+        conn.execute(
+            """
+            INSERT INTO historico_qso (
+                timestamp_fin, hora_utc, tipo_evento, rep_nombre, slot_txt,
+                tg, tg_nombre, participantes_json, cambios, ultimo_rf
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(timestamp_fin),
+                hora_utc or "",
+                tipo_evento or "",
+                rep_nombre or "",
+                slot_txt or "",
+                int(tg or 0),
+                tg_nombre or "",
+                json.dumps(list(participantes or []), ensure_ascii=False),
+                int(cambios or 0),
+                ultimo_rf or "",
+            ),
+        )
+        limite = int(time.time()) - int(retencion_horas * 3600)
+        conn.execute("DELETE FROM historico_qso WHERE timestamp_fin < ?", (limite,))
+
+
+def obtener_estado_vivo():
+    ahora = int(time.time())
+    with _conectar() as conn:
+        filas = conn.execute(
+            """
+            SELECT * FROM estado_vivo
+            ORDER BY tipo DESC, rep_id ASC, slot ASC, tg ASC
+            """
+        ).fetchall()
+
+    slots = []
+    externos = []
+    for f in filas:
+        item = dict(f)
+        try:
+            item["participantes"] = json.loads(item.pop("participantes_json") or "[]")
+        except Exception:
+            item["participantes"] = []
+
+        if item["tx_activo"] and item["tx_inicio"] and (ahora - item["tx_inicio"]) > 180:
+            item["tx_activo"] = 0
+            item["tx_indicativo"] = ""
+            item["tx_nombre"] = ""
+            item["tx_origen"] = ""
+            item["tx_inicio"] = 0
+            if item["estado"] == "EN_TX":
+                item["estado"] = "LIBRE"
+
+        if item["tipo"] == "slot":
+            slots.append(item)
+        else:
+            externos.append(item)
+
+    return {
+        "ahora": ahora,
+        "slots": slots,
+        "externos": externos,
+        "bm_status": obtener_estado_bm(),
+    }
+
+
+def obtener_historico(horas=48, limite=200):
+    corte = int(time.time()) - int(horas * 3600)
+    with _conectar() as conn:
+        filas = conn.execute(
+            """
+            SELECT * FROM historico_qso
+            WHERE timestamp_fin >= ?
+            ORDER BY timestamp_fin DESC, id DESC
+            LIMIT ?
+            """,
+            (corte, int(limite)),
+        ).fetchall()
+
+    eventos = []
+    for f in filas:
+        item = dict(f)
+        try:
+            item["participantes"] = json.loads(item.pop("participantes_json") or "[]")
+        except Exception:
+            item["participantes"] = []
+        eventos.append(item)
+
+    return {"horas": horas, "eventos": eventos}
