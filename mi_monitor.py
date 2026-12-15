@@ -16,6 +16,12 @@ tgs_dinamicos_activos = set()
 paquetes_vistos = deque(maxlen=200)
 vigilante_iniciado = False
 
+# Caches y estado de enlaces confirmados vía API v2 de BrandMeister
+rep_nombres_cache = {}
+tg_nombres_cache = {}
+tgs_enlazados_bm = {}
+ultimo_sync_api_bm = 0
+
 # Estado de salud / demora del feed de BrandMeister
 conectado_en = 0
 bm_en_falla = False
@@ -35,6 +41,295 @@ def formatear_duracion_humana(segundos):
         return f"{minutos}m {seg}s"
     horas, minutos = divmod(minutos, 60)
     return f"{horas}h {minutos}m"
+
+
+def clasificar_tg(tg, tgs_fijos, tgs_locales):
+    if tg in tgs_locales:
+        return "LOCAL"
+    if tg in tgs_fijos:
+        return "ESTATICO"
+    return "DINAMICO"
+
+
+def obtener_info_repetidora_bm(rep_id):
+    rep_id = int(rep_id)
+    if rep_id in rep_nombres_cache and rep_nombres_cache[rep_id]:
+        return rep_nombres_cache[rep_id]
+    try:
+        url = f"https://api.brandmeister.network/v2/device/{rep_id}"
+        r = requests.get(url, timeout=6)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict):
+                callsign = (data.get("callsign") or "").strip()
+                if callsign:
+                    rep_nombres_cache[rep_id] = callsign
+                    db.actualizar_nombre_repetidora(rep_id, callsign)
+                    return callsign
+    except Exception as e:
+        if getattr(cfg, "verbose", False):
+            print(f"[Info BM device {rep_id}] {e}", flush=True)
+    return rep_nombres_cache.get(rep_id) or f"ID {rep_id}"
+
+
+def obtener_nombre_tg_bm(tg):
+    tg = int(tg or 0)
+    if tg <= 0:
+        return ""
+    if tg in tg_nombres_cache:
+        return tg_nombres_cache[tg]
+    try:
+        url = f"https://api.brandmeister.network/v2/talkgroup/{tg}"
+        r = requests.get(url, timeout=5)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict):
+                nombre = (data.get("Name") or data.get("name") or "").strip()
+                tg_nombres_cache[tg] = nombre
+                return nombre
+    except Exception:
+        pass
+    tg_nombres_cache[tg] = ""
+    return ""
+
+
+def consultar_enlaces_bm_rep(rep_id):
+    """
+    Consulta GET /v2/device/{rep_id}/talkgroup en BrandMeister.
+    Devuelve (True, {slot: tg}) si la API respondió correctamente,
+    o (False, {}) si hubo error de red/HTTP.
+    """
+    rep_id = int(rep_id)
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+    try:
+        url = f"https://api.brandmeister.network/v2/device/{rep_id}/talkgroup"
+        r = requests.get(url, timeout=6)
+        if r.status_code != 200:
+            if getattr(cfg, "verbose", False):
+                print(f"[API BM talkgroup {rep_id}] HTTP {r.status_code}", flush=True)
+            return False, {}
+        lista = r.json()
+        if not isinstance(lista, list):
+            return False, {}
+    except Exception as e:
+        if getattr(cfg, "verbose", False):
+            print(f"[Error API BM talkgroup {rep_id}] {e}", flush=True)
+        return False, {}
+
+    enlaces_por_slot = {}
+    for item in lista:
+        if not isinstance(item, dict):
+            continue
+        try:
+            tg = int(item.get("talkgroup") or 0)
+            slot = int(item.get("slot") or 0)
+        except (TypeError, ValueError):
+            continue
+        if tg <= 0 or tg in tgs_locales:
+            continue
+        enlaces_por_slot[slot] = tg
+
+    return True, enlaces_por_slot
+
+
+def procesar_liberacion_dinamica(info, enlaces_actuales_rep=None, motivo_extra=""):
+    """
+    Ejecuta la liberación confirmada de un TG dinámico: notifica por Telegram,
+    guarda resumen si corresponde, desuscribe el TG y actualiza el Live View
+    (dejando el slot LIBRE o ENLAZADO si BM ya lo conectó a otro TG).
+    """
+    tgs_fijos = getattr(cfg, "tg_estaticos", [])
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+    retencion_horas = int(getattr(cfg, "historico_horas", 48))
+
+    desuscribir_tg_dinamico_si_libre(info["tg"])
+
+    rep_id = int(info.get("rep_id", 0))
+    slot = int(info.get("slot", 0))
+    tg_reemplazo = 0
+    if isinstance(enlaces_actuales_rep, dict):
+        tg_cand = int(enlaces_actuales_rep.get(slot) or 0)
+        if tg_cand > 0 and tg_cand != info["tg"]:
+            tg_reemplazo = tg_cand
+
+    hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
+    lista_calls = ", ".join(info["participantes"])
+    rf_ultimo = info.get("ultimo_rf", "")
+    rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
+
+    if tg_reemplazo > 0:
+        nombre_reemplazo = obtener_nombre_tg_bm(tg_reemplazo)
+        reemplazo_txt = f"{tg_reemplazo} - {nombre_reemplazo}" if nombre_reemplazo else str(tg_reemplazo)
+        estado_slot_linea = f"🔄 Nuevo enlace en {info['slot_txt']}: TG {reemplazo_txt}\n"
+    else:
+        estado_slot_linea = ""
+
+    motivo_linea = f"ℹ️ {motivo_extra}\n" if motivo_extra else ""
+    texto = (
+        f"🔌 Conexión finalizada con TG (Canal libre)\n"
+        f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
+        f"📢 TG liberado: {info['tg']} - {info['tg_nombre']}\n"
+        f"{estado_slot_linea}"
+        f"{motivo_linea}"
+        f"👥 Resumen total: {lista_calls} ({info['cambios']} cambios)\n"
+        f"{rf_linea}"
+        f"🕒 Último PTT: {hora_fin} UTC"
+    )
+    print(f"🔌 {info['rep_nombre']} [{info['slot_txt']}] liberó TG {info['tg']}", flush=True)
+    enviar_telegram(texto)
+
+    try:
+        if tg_reemplazo > 0:
+            tg_tipo_nuevo = clasificar_tg(tg_reemplazo, tgs_fijos, tgs_locales)
+            if tg_tipo_nuevo == "DINAMICO":
+                suscribir_tg_dinamico(tg_reemplazo)
+            db.sincronizar_slot_enlazado(
+                clave=info["clave"],
+                rep_id=rep_id,
+                rep_nombre=info["rep_nombre"],
+                slot=slot,
+                slot_txt=info["slot_txt"],
+                tg=tg_reemplazo,
+                tg_nombre=obtener_nombre_tg_bm(tg_reemplazo),
+                tg_tipo=tg_tipo_nuevo,
+                mantener_rueda=False,
+            )
+        else:
+            db.marcar_slot_libre(
+                info["clave"],
+                rep_id=rep_id,
+                rep_nombre=info["rep_nombre"],
+                slot=slot,
+                slot_txt=info["slot_txt"],
+            )
+
+        if info["estado"] != "SOLICITADO" and info["cambios"] > info.get("cambios_guardados", 0):
+            db.guardar_resumen_qso(
+                timestamp_fin=info["ultima_actividad"],
+                hora_utc=hora_fin,
+                tipo_evento="TG dinámico (Canal libre)",
+                rep_nombre=info["rep_nombre"],
+                slot_txt=info["slot_txt"],
+                tg=info["tg"],
+                tg_nombre=info["tg_nombre"],
+                participantes=info["participantes"],
+                cambios=info["cambios"],
+                ultimo_rf=rf_ultimo,
+                retencion_horas=retencion_horas,
+            )
+    except Exception as e:
+        print(f"[Error DB liberación] {e}", flush=True)
+
+
+def sincronizar_enlaces_bm(forzar=False):
+    global ultimo_sync_api_bm
+    ahora = int(time.time())
+    intervalo = int(getattr(cfg, "bm_api_sync_segundos", 60))
+    tgs_fijos = getattr(cfg, "tg_estaticos", [])
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+
+    if intervalo <= 0:
+        return
+
+    if not forzar and (ahora - ultimo_sync_api_bm) < intervalo:
+        return
+
+    ultimo_sync_api_bm = ahora
+
+    for rep_id in cfg.repeater:
+        rep_id = int(rep_id)
+        rep_nombre = obtener_info_repetidora_bm(rep_id)
+        ok, enlaces_por_slot = consultar_enlaces_bm_rep(rep_id)
+        if not ok:
+            continue
+
+        # Actualizar mapa en memoria para esta repetidora
+        for k in list(tgs_enlazados_bm.keys()):
+            if k[0] == rep_id and k[1] not in enlaces_por_slot:
+                tgs_enlazados_bm.pop(k, None)
+        for slot, tg in enlaces_por_slot.items():
+            tgs_enlazados_bm[(rep_id, slot)] = tg
+
+        slots_a_revisar = [1, 2]
+        if 0 in enlaces_por_slot:
+            slots_a_revisar.append(0)
+
+        for slot in slots_a_revisar:
+            clave = f"rep_{rep_id}_ts{slot}"
+            slot_txt = f"TS{slot}" if slot in (1, 2) else "Simplex"
+            info_activa = estado_ts.get(clave)
+
+            # Si tenemos un TG dinámico en seguimiento y ya pasaron >= 30s desde el último PTT RF
+            # (margen para que BM registre enlaces recién pedidos), verificar si BM lo soltó antes de tiempo
+            if (
+                info_activa
+                and info_activa["tg"] not in tgs_fijos
+                and info_activa["tg"] not in tgs_locales
+                and (ahora - info_activa["ultima_actividad_rf"]) >= 30
+            ):
+                tg_en_bm = int(enlaces_por_slot.get(slot) or 0)
+                if tg_en_bm != info_activa["tg"]:
+                    liberado = estado_ts.pop(clave)
+                    liberado["clave"] = clave
+                    procesar_liberacion_dinamica(
+                        liberado,
+                        enlaces_actuales_rep=enlaces_por_slot,
+                        motivo_extra="Desconexión confirmada por API BrandMeister",
+                    )
+                    continue
+
+            if slot in enlaces_por_slot:
+                tg_bm = enlaces_por_slot[slot]
+                tg_tipo = clasificar_tg(tg_bm, tgs_fijos, tgs_locales)
+
+                if tg_tipo == "DINAMICO":
+                    suscribir_tg_dinamico(tg_bm)
+
+                if info_activa and info_activa["estado"] in ("CONFIRMADO", "SOLICITADO"):
+                    continue
+
+                tg_nombre = ""
+                if info_activa and info_activa["tg"] == tg_bm and info_activa.get("tg_nombre"):
+                    tg_nombre = info_activa["tg_nombre"]
+                if not tg_nombre:
+                    tg_nombre = obtener_nombre_tg_bm(tg_bm)
+
+                mantener_rueda = bool(
+                    info_activa
+                    and info_activa["tg"] == tg_bm
+                    and info_activa.get("participantes")
+                )
+                try:
+                    db.sincronizar_slot_enlazado(
+                        clave=clave,
+                        rep_id=rep_id,
+                        rep_nombre=rep_nombre,
+                        slot=slot,
+                        slot_txt=slot_txt,
+                        tg=tg_bm,
+                        tg_nombre=tg_nombre,
+                        tg_tipo=tg_tipo,
+                        mantener_rueda=mantener_rueda,
+                    )
+                except Exception as e:
+                    print(f"[Error DB sync enlace BM] {e}", flush=True)
+            else:
+                if info_activa and info_activa["estado"] in ("CONFIRMADO", "SOLICITADO"):
+                    continue
+                if info_activa and info_activa["estado"] == "QSO_FINALIZADO":
+                    cerrado = estado_ts.pop(clave, None)
+                    if cerrado:
+                        desuscribir_tg_dinamico_si_libre(cerrado["tg"])
+                try:
+                    db.marcar_slot_libre(
+                        clave,
+                        rep_id=rep_id,
+                        rep_nombre=rep_nombre,
+                        slot=slot,
+                        slot_txt=slot_txt,
+                    )
+                except Exception as e:
+                    print(f"[Error DB liberar slot sin enlace] {e}", flush=True)
 
 
 def evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
@@ -147,14 +442,6 @@ def evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
     return True
 
 
-def clasificar_tg(tg, tgs_fijos, tgs_locales):
-    if tg in tgs_locales:
-        return "LOCAL"
-    if tg in tgs_fijos:
-        return "ESTATICO"
-    return "DINAMICO"
-
-
 def rssi_a_escala_s(rssi):
     try:
         val = float(rssi)
@@ -243,7 +530,8 @@ def desuscribir_tg_dinamico_si_libre(tg):
     if tg not in tgs_dinamicos_activos:
         return
     sigue_en_uso = any(info["tg"] == tg for info in estado_ts.values())
-    if not sigue_en_uso:
+    sigue_enlazado_bm = any(tg_bm == tg for tg_bm in tgs_enlazados_bm.values())
+    if not sigue_en_uso and not sigue_enlazado_bm:
         tgs_dinamicos_activos.discard(tg)
         try:
             sio.emit("leave", f"dst_{tg}")
@@ -253,7 +541,7 @@ def desuscribir_tg_dinamico_si_libre(tg):
 
 
 def vigilar_timeouts():
-    print("⏱️ Vigilante de estados (Estáticos + Dinámicos + Locales) iniciado.", flush=True)
+    print("⏱️ Vigilante de estados (Estáticos + Dinámicos + Locales + API BM) iniciado.", flush=True)
     ciclos = 0
     while True:
         sio.sleep(5)
@@ -263,6 +551,7 @@ def vigilar_timeouts():
         t_cierre = t_perdida + 60
         retencion_horas = int(getattr(cfg, "historico_horas", 48))
         max_lag = int(getattr(cfg, "max_lag_segundos", 60))
+        api_sync_hab = int(getattr(cfg, "bm_api_sync_segundos", 60)) > 0
         tgs_fijos = getattr(cfg, "tg_estaticos", [])
         tgs_locales = getattr(cfg, "tg_locales", [9])
         ahora = int(time.time())
@@ -283,6 +572,7 @@ def vigilar_timeouts():
         ts_fin_qso = []
         ts_liberados = []
         tgs_cerrados = []
+        cache_consultas_rep = {}
 
         for clave in list(estado_ts.keys()):
             info = estado_ts[clave]
@@ -297,11 +587,54 @@ def vigilar_timeouts():
                     cerrado["liberar_vivo"] = True
                     ts_fin_qso.append(cerrado)
             else:
+                # 1. Al cumplirse el tiempo teórico de desconexión, verificar con la API real de BM
                 if inactividad_rf >= t_cierre:
+                    rep_id_ev = int(info.get("rep_id", 0))
+                    slot_ev = int(info.get("slot", 0))
+
+                    if api_sync_hab and rep_id_ev > 0:
+                        if rep_id_ev not in cache_consultas_rep:
+                            cache_consultas_rep[rep_id_ev] = consultar_enlaces_bm_rep(rep_id_ev)
+                        ok_api, enlaces_rep = cache_consultas_rep[rep_id_ev]
+
+                        if ok_api:
+                            # Actualizar mapa en memoria para este repetidor
+                            for k in list(tgs_enlazados_bm.keys()):
+                                if k[0] == rep_id_ev and k[1] not in enlaces_rep:
+                                    tgs_enlazados_bm.pop(k, None)
+                            for s_k, tg_v in enlaces_rep.items():
+                                tgs_enlazados_bm[(rep_id_ev, s_k)] = tg_v
+
+                            if int(enlaces_rep.get(slot_ev) or 0) == info["tg"]:
+                                # BrandMeister TODAVÍA mantiene el TG enlazado: no emitir falsa desconexión
+                                if (ahora - info.get("ultimo_aviso_retenido", 0)) >= 120:
+                                    info["ultimo_aviso_retenido"] = ahora
+                                    print(
+                                        f"⏳ Tiempo teórico ({t_cierre}s) cumplido en {info['rep_nombre']} [{info['slot_txt']}] "
+                                        f"TG {info['tg']}, pero API BM confirma que sigue conectado.",
+                                        flush=True,
+                                    )
+                                continue
+                            else:
+                                # API BM confirma que el TG se desconectó (o cambió a otro)
+                                liberado = estado_ts.pop(clave)
+                                liberado["clave"] = clave
+                                liberado["enlaces_actuales_rep"] = enlaces_rep
+                                liberado["motivo_extra"] = "Confirmado por API BrandMeister"
+                                ts_liberados.append(liberado)
+                                continue
+                        else:
+                            # Si la API no responde, esperar hasta t_cierre + 180s antes de aplicar respaldo teórico
+                            if inactividad_rf < (t_cierre + 180):
+                                continue
+
                     liberado = estado_ts.pop(clave)
                     liberado["clave"] = clave
-                    desuscribir_tg_dinamico_si_libre(liberado["tg"])
+                    liberado["enlaces_actuales_rep"] = None
+                    liberado["motivo_extra"] = ""
                     ts_liberados.append(liberado)
+
+                # 2. Fin de QSO hablado (el TG sigue enlazado pero terminó la charla)
                 elif info["estado"] == "CONFIRMADO" and inactividad_total >= t_fin_qso:
                     info["estado"] = "QSO_FINALIZADO"
                     info["cambios_guardados"] = info["cambios"]
@@ -357,21 +690,40 @@ def vigilar_timeouts():
                     ultimo_rf=rf_ultimo,
                     retencion_horas=retencion_horas,
                 )
-                if info.get("liberar_vivo"):
+                rep_id_ev = int(info.get("rep_id", 0))
+                slot_ev = int(info.get("slot", 0))
+                sigue_enlazado = (
+                    info["tg"] in tgs_fijos
+                    or tgs_enlazados_bm.get((rep_id_ev, slot_ev)) == info["tg"]
+                )
+
+                if info.get("liberar_vivo") and not sigue_enlazado:
                     db.marcar_slot_libre(
                         info["clave"],
-                        rep_id=info.get("rep_id", 0),
+                        rep_id=rep_id_ev,
                         rep_nombre=info["rep_nombre"],
-                        slot=info.get("slot", 0),
+                        slot=slot_ev,
                         slot_txt=info["slot_txt"],
+                    )
+                elif sigue_enlazado and info.get("liberar_vivo"):
+                    db.sincronizar_slot_enlazado(
+                        clave=info["clave"],
+                        rep_id=rep_id_ev,
+                        rep_nombre=info["rep_nombre"],
+                        slot=slot_ev,
+                        slot_txt=info["slot_txt"],
+                        tg=info["tg"],
+                        tg_nombre=info["tg_nombre"],
+                        tg_tipo=clasificar_tg(info["tg"], tgs_fijos, tgs_locales),
+                        mantener_rueda=False,
                     )
                 else:
                     db.sincronizar_estado_vivo(
                         clave=info["clave"],
                         tipo="slot",
-                        rep_id=info.get("rep_id", 0),
+                        rep_id=rep_id_ev,
                         rep_nombre=info["rep_nombre"],
-                        slot=info.get("slot", 0),
+                        slot=slot_ev,
                         slot_txt=info["slot_txt"],
                         tg=info["tg"],
                         tg_nombre=info["tg_nombre"],
@@ -386,45 +738,11 @@ def vigilar_timeouts():
                 print(f"[Error DB fin QSO] {e}", flush=True)
 
         for info in ts_liberados:
-            hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
-            lista_calls = ", ".join(info["participantes"])
-            rf_ultimo = info.get("ultimo_rf", "")
-            rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
-            texto = (
-                f"🔌 Conexión finalizada con TG (Canal libre)\n"
-                f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
-                f"📢 TG liberado: {info['tg']} - {info['tg_nombre']}\n"
-                f"👥 Resumen total: {lista_calls} ({info['cambios']} cambios)\n"
-                f"{rf_linea}"
-                f"🕒 Último PTT: {hora_fin} UTC"
+            procesar_liberacion_dinamica(
+                info,
+                enlaces_actuales_rep=info.get("enlaces_actuales_rep"),
+                motivo_extra=info.get("motivo_extra", ""),
             )
-            print(f"🔌 {info['rep_nombre']} [{info['slot_txt']}] liberó TG {info['tg']}", flush=True)
-            enviar_telegram(texto)
-
-            try:
-                db.marcar_slot_libre(
-                    info["clave"],
-                    rep_id=info.get("rep_id", 0),
-                    rep_nombre=info["rep_nombre"],
-                    slot=info.get("slot", 0),
-                    slot_txt=info["slot_txt"],
-                )
-                if info["estado"] != "SOLICITADO" and info["cambios"] > info.get("cambios_guardados", 0):
-                    db.guardar_resumen_qso(
-                        timestamp_fin=info["ultima_actividad"],
-                        hora_utc=hora_fin,
-                        tipo_evento="TG dinámico (Canal libre)",
-                        rep_nombre=info["rep_nombre"],
-                        slot_txt=info["slot_txt"],
-                        tg=info["tg"],
-                        tg_nombre=info["tg_nombre"],
-                        participantes=info["participantes"],
-                        cambios=info["cambios"],
-                        ultimo_rf=rf_ultimo,
-                        retencion_horas=retencion_horas,
-                    )
-            except Exception as e:
-                print(f"[Error DB liberación] {e}", flush=True)
 
         for sesion in tgs_cerrados:
             hora_fin = datetime.fromtimestamp(sesion["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
@@ -458,6 +776,9 @@ def vigilar_timeouts():
             except Exception as e:
                 print(f"[Error DB TG externo] {e}", flush=True)
 
+        # Sincronizar estado real de enlaces (estáticos y dinámicos) con la API v2 de BrandMeister
+        sincronizar_enlaces_bm(forzar=False)
+
 
 @sio.event
 def connect():
@@ -484,6 +805,8 @@ def connect():
             continue
         sio.emit("join", f"dst_{tg_din}")
         print(f"📡 Re-suscrito a TG dinámico activo {tg_din}", flush=True)
+
+    sio.start_background_task(sincronizar_enlaces_bm, True)
 
 
 @sio.event
@@ -522,6 +845,11 @@ def on_mqtt(data):
     ruta = llamada.get("Route")
     total_paquetes = int(llamada.get("TotalCount") or 0)
 
+    if rep_id in cfg.repeater and rep_call:
+        rep_nombres_cache[rep_id] = rep_call
+    if tg > 0 and tg_nombre:
+        tg_nombres_cache[tg] = tg_nombre
+
     if not indicativo or indicativo in cfg.noisy_calls:
         return
 
@@ -555,7 +883,7 @@ def on_mqtt(data):
         if rep_id in cfg.repeater:
             clave = f"rep_{rep_id}_ts{slot}"
             slot_txt = f"TS{slot}" if slot in (1, 2) else "Simplex"
-            nombre_rep = rep_call if rep_call else f"ID {rep_id}"
+            nombre_rep = rep_call or rep_nombres_cache.get(rep_id) or f"ID {rep_id}"
             try:
                 db.registrar_tx_inicio(
                     clave=clave,
@@ -565,7 +893,7 @@ def on_mqtt(data):
                     slot=slot,
                     slot_txt=slot_txt,
                     tg=tg,
-                    tg_nombre=tg_nombre,
+                    tg_nombre=tg_nombre or tg_nombres_cache.get(tg, ""),
                     tg_tipo=clasificar_tg(tg, tgs_fijos, tgs_locales),
                     tx_indicativo=indicativo,
                     tx_nombre=nombre,
@@ -613,7 +941,7 @@ def on_mqtt(data):
                     slot=0,
                     slot_txt="Internet",
                     tg=tg,
-                    tg_nombre=tg_nombre,
+                    tg_nombre=tg_nombre or tg_nombres_cache.get(tg, ""),
                     tg_tipo="EXTERNO",
                     tx_indicativo=indicativo,
                     tx_nombre=nombre,
@@ -642,11 +970,13 @@ def on_mqtt(data):
     if rep_id in cfg.repeater:
         clave = f"rep_{rep_id}_ts{slot}"
         slot_txt = f"TS{slot}" if slot in (1, 2) else "Simplex"
-        nombre_rep = rep_call if rep_call else f"ID {rep_id}"
+        nombre_rep = rep_call or rep_nombres_cache.get(rep_id) or f"ID {rep_id}"
+        tg_nombre_efectivo = tg_nombre or tg_nombres_cache.get(tg, "")
 
         # Manejo de desconexión explícita con TG 4000
         if tg == 4000:
             actual = estado_ts.pop(clave, None)
+            tgs_enlazados_bm.pop((rep_id, slot), None)
             if actual and actual["tg"] not in tgs_fijos and actual["tg"] not in tgs_locales:
                 tg_anterior = actual["tg"]
                 desuscribir_tg_dinamico_si_libre(tg_anterior)
@@ -688,6 +1018,7 @@ def on_mqtt(data):
                     db.detener_tx(clave)
                 except Exception:
                     pass
+                sio.start_background_task(sincronizar_enlaces_bm, True)
                 if cfg.verbose:
                     print(f"ℹ️ TG 4000 enviado en {nombre_rep} [{slot_txt}] por {indicativo} (sin TG dinámico activo)", flush=True)
             return
@@ -717,7 +1048,7 @@ def on_mqtt(data):
                     "rep_id": rep_id,
                     "slot": slot,
                     "tg": tg,
-                    "tg_nombre": tg_nombre,
+                    "tg_nombre": tg_nombre_efectivo,
                     "rep_nombre": nombre_rep,
                     "slot_txt": slot_txt,
                     "ultima_actividad": ahora,
@@ -736,7 +1067,7 @@ def on_mqtt(data):
                     "rep_id": rep_id,
                     "slot": slot,
                     "tg": tg,
-                    "tg_nombre": tg_nombre,
+                    "tg_nombre": tg_nombre_efectivo,
                     "rep_nombre": nombre_rep,
                     "slot_txt": slot_txt,
                     "ultima_actividad": ahora,
@@ -747,6 +1078,7 @@ def on_mqtt(data):
                     "ultimo_rf": rf_txt,
                     "aviso_internet_enviado": False
                 }
+                tgs_enlazados_bm[(rep_id, slot)] = tg
                 suscribir_tg_dinamico(tg)
                 accion_mensaje = "PEDIDO" if nuevo_estado == "SOLICITADO" else "CONFIRMACION_INICIAL"
         else:
@@ -754,6 +1086,8 @@ def on_mqtt(data):
             actual["ultima_actividad"] = ahora
             actual["ultima_actividad_rf"] = ahora
             actual["cambios"] += 1
+            if tg_nombre_efectivo and not actual.get("tg_nombre"):
+                actual["tg_nombre"] = tg_nombre_efectivo
             if rf_txt:
                 actual["ultimo_rf"] = rf_txt
             if indicativo not in actual["participantes"]:
@@ -793,7 +1127,7 @@ def on_mqtt(data):
             texto = (
                 f"📡 Pedido de conexión a TG dinámico\n"
                 f"🗼 Repetidora: {nombre_rep} | 🔀 {slot_txt}\n"
-                f"📢 TG {tg} - {tg_nombre}\n"
+                f"📢 TG {tg} - {tg_nombre_efectivo}\n"
                 f"👤 {usuario_txt}\n"
                 f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
             )
@@ -811,7 +1145,7 @@ def on_mqtt(data):
             texto = (
                 f"{titulos[accion_mensaje]}\n"
                 f"🗼 Repetidora: {nombre_rep} | 🔀 {slot_txt}\n"
-                f"📢 TG {tg} - {tg_nombre}\n"
+                f"📢 TG {tg} - {tg_nombre_efectivo}\n"
                 f"👤 {usuario_txt}\n"
                 f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
             )
@@ -900,7 +1234,7 @@ def on_mqtt(data):
             es_nuevo = True
             sesiones_tg_externo[clave_tg] = {
                 "tg": tg,
-                "tg_nombre": tg_nombre,
+                "tg_nombre": tg_nombre or tg_nombres_cache.get(tg, ""),
                 "ultima_actividad": ahora,
                 "participantes": [indicativo],
                 "cambios": 1,
@@ -938,7 +1272,7 @@ def on_mqtt(data):
         if es_nuevo:
             texto = (
                 f"🌐 Actividad en TG (por internet)\n"
-                f"📢 TG {tg} - {tg_nombre}\n"
+                f"📢 TG {tg} - {sesion['tg_nombre']}\n"
                 f"👤 {usuario_txt}\n"
                 f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
             )
@@ -956,6 +1290,7 @@ if __name__ == "__main__":
         lag_segundos=0,
         max_lag_segundos=int(getattr(cfg, "max_lag_segundos", 60)),
     )
+    sincronizar_enlaces_bm(forzar=True)
 
     bm_url = "https://" + "api.brandmeister.network"
     sio.connect(

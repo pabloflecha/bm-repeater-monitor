@@ -159,6 +159,20 @@ def inicializar_slots_repetidora(repeater_ids):
                 )
 
 
+def actualizar_nombre_repetidora(rep_id, rep_nombre):
+    if not rep_nombre:
+        return
+    with _conectar() as conn:
+        conn.execute(
+            """
+            UPDATE estado_vivo
+            SET rep_nombre = ?
+            WHERE tipo = 'slot' AND rep_id = ? AND (rep_nombre = '' OR rep_nombre LIKE 'ID %')
+            """,
+            (rep_nombre, int(rep_id)),
+        )
+
+
 def registrar_tx_inicio(
     clave,
     tipo,
@@ -212,7 +226,7 @@ def registrar_tx_inicio(
             ON CONFLICT(clave) DO UPDATE SET
                 tipo = excluded.tipo,
                 rep_id = excluded.rep_id,
-                rep_nombre = excluded.rep_nombre,
+                rep_nombre = CASE WHEN excluded.rep_nombre != '' AND excluded.rep_nombre NOT LIKE 'ID %' THEN excluded.rep_nombre ELSE estado_vivo.rep_nombre END,
                 slot = excluded.slot,
                 slot_txt = excluded.slot_txt,
                 tg = excluded.tg,
@@ -308,7 +322,7 @@ def sincronizar_estado_vivo(
             ON CONFLICT(clave) DO UPDATE SET
                 tipo = excluded.tipo,
                 rep_id = excluded.rep_id,
-                rep_nombre = excluded.rep_nombre,
+                rep_nombre = CASE WHEN excluded.rep_nombre != '' AND excluded.rep_nombre NOT LIKE 'ID %' THEN excluded.rep_nombre ELSE estado_vivo.rep_nombre END,
                 slot = excluded.slot,
                 slot_txt = excluded.slot_txt,
                 tg = excluded.tg,
@@ -346,6 +360,104 @@ def sincronizar_estado_vivo(
         )
 
 
+def sincronizar_slot_enlazado(
+    clave,
+    rep_id,
+    rep_nombre,
+    slot,
+    slot_txt,
+    tg,
+    tg_nombre,
+    tg_tipo,
+    mantener_rueda=False,
+):
+    ahora = int(time.time())
+    tg = int(tg or 0)
+    with _conectar() as conn:
+        fila = conn.execute(
+            """
+            SELECT tg, tg_nombre, estado, tx_activo, participantes_json, cambios, ultimo_rf, ultima_actividad
+            FROM estado_vivo
+            WHERE clave = ?
+            """,
+            (clave,),
+        ).fetchone()
+
+        # No interrumpir una transmisión en vivo o un QSO activo
+        if fila and (fila["tx_activo"] == 1 or fila["estado"] in ("CONFIRMADO", "SOLICITADO")):
+            if fila["tg"] == tg:
+                conn.execute(
+                    """
+                    UPDATE estado_vivo
+                    SET tg_tipo = ?,
+                        tg_nombre = CASE WHEN ? != '' THEN ? ELSE tg_nombre END,
+                        rep_nombre = CASE WHEN ? != '' AND ? NOT LIKE 'ID %' THEN ? ELSE rep_nombre END,
+                        actualizado_en = ?
+                    WHERE clave = ?
+                    """,
+                    (tg_tipo or "", tg_nombre or "", tg_nombre or "", rep_nombre or "", rep_nombre or "", rep_nombre or "", ahora, clave),
+                )
+            return
+
+        mismo_tg = bool(fila and fila["tg"] == tg)
+        nombre_final = (tg_nombre or "").strip() or (fila["tg_nombre"] if mismo_tg else "")
+
+        if mantener_rueda and mismo_tg and fila:
+            participantes_json = fila["participantes_json"] or "[]"
+            cambios = int(fila["cambios"] or 0)
+            ultimo_rf = fila["ultimo_rf"] or ""
+            ultima_actividad = int(fila["ultima_actividad"] or 0)
+        else:
+            participantes_json = "[]"
+            cambios = 0
+            ultimo_rf = ""
+            ultima_actividad = 0
+
+        conn.execute(
+            """
+            INSERT INTO estado_vivo (
+                clave, tipo, rep_id, rep_nombre, slot, slot_txt,
+                tg, tg_nombre, tg_tipo, estado,
+                tx_activo, tx_indicativo, tx_nombre, tx_origen, tx_inicio,
+                participantes_json, cambios, ultimo_rf, ultima_actividad, actualizado_en
+            ) VALUES (?, 'slot', ?, ?, ?, ?, ?, ?, ?, 'ENLAZADO', 0, '', '', '', 0, ?, ?, ?, ?, ?)
+            ON CONFLICT(clave) DO UPDATE SET
+                rep_nombre = CASE WHEN excluded.rep_nombre != '' AND excluded.rep_nombre NOT LIKE 'ID %' THEN excluded.rep_nombre ELSE estado_vivo.rep_nombre END,
+                slot = excluded.slot,
+                slot_txt = excluded.slot_txt,
+                tg = excluded.tg,
+                tg_nombre = excluded.tg_nombre,
+                tg_tipo = excluded.tg_tipo,
+                estado = 'ENLAZADO',
+                tx_activo = 0,
+                tx_indicativo = '',
+                tx_nombre = '',
+                tx_origen = '',
+                tx_inicio = 0,
+                participantes_json = excluded.participantes_json,
+                cambios = excluded.cambios,
+                ultimo_rf = excluded.ultimo_rf,
+                ultima_actividad = excluded.ultima_actividad,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (
+                clave,
+                int(rep_id or 0),
+                rep_nombre or "",
+                int(slot or 0),
+                slot_txt or "",
+                tg,
+                nombre_final,
+                tg_tipo or "",
+                participantes_json,
+                cambios,
+                ultimo_rf,
+                ultima_actividad,
+                ahora,
+            ),
+        )
+
+
 def marcar_slot_libre(clave, rep_id=0, rep_nombre="", slot=0, slot_txt=""):
     ahora = int(time.time())
     with _conectar() as conn:
@@ -358,7 +470,7 @@ def marcar_slot_libre(clave, rep_id=0, rep_nombre="", slot=0, slot_txt=""):
                 participantes_json, cambios, ultimo_rf, ultima_actividad, actualizado_en
             ) VALUES (?, 'slot', ?, ?, ?, ?, 0, '', '', 'LIBRE', 0, '', '', '', 0, '[]', 0, '', ?, ?)
             ON CONFLICT(clave) DO UPDATE SET
-                rep_nombre = CASE WHEN excluded.rep_nombre != '' THEN excluded.rep_nombre ELSE estado_vivo.rep_nombre END,
+                rep_nombre = CASE WHEN excluded.rep_nombre != '' AND excluded.rep_nombre NOT LIKE 'ID %' THEN excluded.rep_nombre ELSE estado_vivo.rep_nombre END,
                 tg = 0,
                 tg_nombre = '',
                 tg_tipo = '',

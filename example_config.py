@@ -42,6 +42,9 @@ tiempo_perdida_tg = 600
 # tanto por Telegram como en el panel web, avisando nuevamente cuando se normalice.
 max_lag_segundos = 60
 
+# Intervalo en segundos para consultar la API v2 de BrandMeister (/v2/device/{id}/talkgroup)
+# y confirmar los TGs enlazados en cada TimeSlot del panel web (0 para desactivar).
+bm_api_sync_segundos = 60
 
 # --- TELEMETRÍA RF Y LOGS ---
 

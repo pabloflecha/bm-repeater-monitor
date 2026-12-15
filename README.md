@@ -2,23 +2,26 @@
 
 Sistema en Python diseñado para correr en **Raspberry Pi** que monitorea en tiempo real el tráfico de repetidoras, hotspots y Talkgroups en la red **BrandMeister**, enviando notificaciones inteligentes a **Telegram** y ofreciendo un **Panel Web en Vivo (Live View) con histórico de QSOs de 48 horas**.
 
-A diferencia de los monitores tradicionales que envían una alerta en cada cambio de PTT, este sistema utiliza una **máquina de estados independiente por ranura (`TS1` y `TS2`)** que distingue entre Talkgroups estáticos, dinámicos, locales (como el TG 9) y externos.
+A diferencia de los monitores tradicionales que envían una alerta en cada cambio de PTT, este sistema combina el flujo **WebSocket en tiempo real** con consultas periódicas a la **API v2 de BrandMeister** para mantener una **máquina de estados independiente por ranura (`TS1` y `TS2`)** que distingue entre Talkgroups estáticos, dinámicos, locales (como el TG 9) y externos.
 
 ---
 
 ## ✨ Características principales
 
 * **Separación independiente de ranuras (`TS1` y `TS2`):** La actividad en un slot no bloquea ni silencia las alertas del otro.
+* **Verificación real de enlaces con la API v2 de BrandMeister:**
+  * Consulta `/v2/device/{id}/talkgroup` y `/v2/device/{id}` al iniciar y de forma periódica (`bm_api_sync_segundos`) para mostrar en el panel web qué Talkgroups (estáticos o dinámicos) están realmente **enlazados** en cada TimeSlot, incluso sin tráfico de voz o tras reiniciar la Raspberry Pi.
+  * Al cumplirse el tiempo teórico de caída de un TG dinámico (`tiempo_perdida_tg + 60s`), verifica contra la API si BrandMeister sigue manteniendo el enlace antes de emitir el aviso de desconexión, evitando falsas alertas. También detecta desconexiones hechas desde el panel/SelfCare de BrandMeister.
 * **Diferenciación de TGs Estáticos, Dinámicos y Locales:**
   * **TG Local (ej. `TG 9`):** Se monitorea exclusivamente en RF de tu repetidora sin suscribirse al tráfico global de internet ni emitir avisos falsos de conexión/desconexión.
-  * **TG Estático:** Reporta el inicio de actividad y el fin de la charla tras un tiempo de silencio, sin emitir falsos avisos de desconexión.
+  * **TG Estático:** Reporta el inicio de actividad y el fin de la charla tras un tiempo de silencio, manteniendo el estado **Enlazado** en la web sin emitir falsos avisos de desconexión.
   * **TG Dinámico:** Detecta los 4 estados reales del enlace:
     1. 📡 **Pedido de conexión:** Toque corto de PTT menor a `tiempo_solicitud` (ej. `< 3s`).
     2. ✅ **Confirmación / Inicio de actividad:** Transmisión hablada (`>= 3s`) que confirma el QSO.
     3. ⏸️ **Actividad finalizada:** Silencio prolongado (`tiempo_fin_qso`) donde termina la charla pero el TG sigue enlazado.
-    4. 🔌 **Conexión finalizada:** Liberación total del TS tras cumplirse el tiempo de caída dinámica de BrandMeister (`tiempo_perdida_tg + 60s`).
+    4. 🔌 **Conexión finalizada:** Liberación total del TS confirmada tras cumplirse el tiempo de caída dinámica o desconexión manual (`TG 4000` / SelfCare).
 * **Panel Web en Vivo + Histórico de 48 hs (`web_monitor.py`):**
-  * **Live View:** Muestra qué estación está modulando en vivo (`🔴 TX EN VIVO` con cronómetro), quiénes participan en la rueda actual (*posiblemente a la escucha*), señal en escala S / dBm y tasa de pérdida (`Loss %`).
+  * **Live View:** Muestra qué estación está modulando en vivo (`🔴 TX EN VIVO` con cronómetro), los TGs enlazados en reposo (`ENLAZADO`), quiénes participan en la rueda actual (*posiblemente a la escucha*), señal en escala S / dBm y tasa de pérdida (`Loss %`).
   * **Histórico de QSOs:** Guarda únicamente los resúmenes finales de cada rueda (sin saturar con cada cambio individual) y purga automáticamente los registros con más de 48 horas.
 * **Detección automática de demoras/fallas en BrandMeister:** Si el feed de BrandMeister supera el retraso configurado (`max_lag_segundos`), descarta los paquetes viejos, avisa por Telegram y muestra una alerta en el panel web; vuelve a notificar automáticamente cuando la red se normaliza.
 * **Vigilancia de TG externo:** Avisa si alguien llama a un TG específico desde internet cuando la repetidora no está conectada.
@@ -30,7 +33,7 @@ A diferencia de los monitores tradicionales que envían una alerta en cada cambi
 
 | Archivo | Función |
 | :--- | :--- |
-| `mi_monitor.py` | Servicio principal: conecta al WebSocket de BrandMeister, gestiona estados, envía alertas a Telegram y sincroniza datos en SQLite. |
+| `mi_monitor.py` | Servicio principal: conecta al WebSocket de BrandMeister, sincroniza enlaces reales vía API v2, gestiona estados, envía alertas a Telegram y actualiza SQLite. |
 | `web_monitor.py` | Servicio web independiente (Flask): sirve el dashboard **Live View** e **Histórico** y expone `/api/live` y `/api/historico`. |
 | `db.py` | Capa de acceso a la base de datos compartida **SQLite** (`monitor.db` en modo WAL para lectura/escritura simultánea). |
 | `diagnostico_bm.py` | Herramienta de consola para verificar reloj/NTP, configuración, base de datos y medir en vivo la demora (lag) de BrandMeister. |
@@ -75,8 +78,9 @@ nano config.py
   * `min_duration`: Duración mínima en segundos de un PTT para TGs estáticos, locales o externos (por defecto `2`).
   * `tiempo_solicitud`: Segundos límite para clasificar un toque como pedido de conexión (por defecto `3`).
   * `tiempo_fin_qso`: Segundos de silencio para dar por terminada una rueda (por defecto `180`).
-  * `tiempo_perdida_tg`: Tiempo en segundos que tarda BrandMeister en soltar un TG dinámico (por defecto `600`).
+  * `tiempo_perdida_tg`: Tiempo base en segundos antes de verificar con la API si BrandMeister soltó un TG dinámico (por defecto `600`).
   * `max_lag_segundos`: Retraso máximo aceptable en segundos para paquetes de BrandMeister (por defecto `60`). Si se supera, se descartan eventos atrasados y se emite alerta de demora en Telegram y en la web.
+  * `bm_api_sync_segundos`: Intervalo en segundos para consultar la API v2 de BrandMeister (`/v2/device/{id}/talkgroup`) y confirmar los TGs enlazados en cada TimeSlot del panel web (por defecto `60`; usa `0` para desactivar).
 * **Telemetría y Telegram:**
   * `s9_dbm`: Nivel de referencia en dBm para `S9` (por defecto `-73.0`).
   * `telegram`: `True` para activar notificaciones por Telegram, `False` para desactivarlas.
@@ -84,7 +88,7 @@ nano config.py
   * `telegram_api_hash`: Token completo de tu bot generado con `@BotFather`.
 * **Panel Web e Histórico:**
   * `web_titulo`: Título mostrado en el encabezado de la web (por defecto `"Monitor DMR BrandMeister"`).
-  * `web_host`: IP de escucha del servidor web (`"0.0.0.0"` para red local o `"127.0.0.1"` si usás proxy inverso con HTTPS).
+  * `web_host`: IP de escucha del servidor web (`"0.0.0.0"` para acceso en red local o con Tailscale Funnel; `"127.0.0.1"` si usás Caddy/Nginx local).
   * `web_port`: Puerto del panel web (por defecto `8080`).
   * `historico_horas`: Horas de retención de los resúmenes de QSO en SQLite (por defecto `48`).
 
@@ -160,26 +164,39 @@ Una vez iniciado, podés abrir el panel desde cualquier navegador en tu red loca
 
 ---
 
-## 🌐 Acceso externo con DDNS y HTTPS (Opcional)
+## 🌐 Acceso externo desde Internet (Opcional)
 
-Si tenés IP pública dinámica y querés publicar el panel web en internet de forma segura con certificado SSL automático:
+### Opción A: Tailscale Funnel (Portátil entre routers, sin abrir puertos ni dominio propio)
+Ideal si llevás la Raspberry Pi a distintos lugares o no querés configurar Port Forwarding en el router:
 
-1. **DDNS (ej. DuckDNS):** Configurá una tarea en `crontab -e` para actualizar tu dominio cada 5 minutos:
+1. Instala Tailscale en la Raspberry Pi y vincúlala a tu cuenta:
+   ```bash
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
+   ```
+2. Publica el puerto `8080` de forma persistente (`--bg`) con HTTPS automático:
+   ```bash
+   sudo tailscale funnel --bg 8080
+   ```
+3. Consulta tu URL pública fija (`https://...ts.net`) con:
+   ```bash
+   sudo tailscale funnel status
+   ```
+   *(El túnel queda guardado y arranca solo al reiniciar la Raspberry Pi).*
+
+### Opción B: DDNS (DuckDNS) + Caddy (En router fijo con puertos 80/443)
+1. Configura una tarea en `crontab -e` para actualizar tu subdominio cada 5 minutos:
    ```bash
    */5 * * * * curl -s "https://www.duckdns.org/update?domains=TU_DOMINIO&token=TU_TOKEN&ip=" >/dev/null 2>&1
    ```
-2. **Router:** Fijá la IP local de la Raspberry Pi y redirigí los puertos externos **80** y **443** (TCP) hacia ella.
-3. **Proxy inverso con HTTPS (`Caddy`):**
-   ```bash
-   sudo apt install -y caddy
-   ```
-   Edita `/etc/caddy/Caddyfile` dejando:
+2. Fija la IP local de la Raspberry Pi en tu router y redirige los puertos externos **80** y **443** (TCP) hacia ella.
+3. Instala `caddy` (`sudo apt install -y caddy`) y edita `/etc/caddy/Caddyfile`:
    ```caddy
    TU_DOMINIO.duckdns.org {
        reverse_proxy 127.0.0.1:8080
    }
    ```
-   Luego cambia `web_host = "127.0.0.1"` en `config.py` y reinicia ambos servicios (`sudo systemctl reload caddy && sudo systemctl restart web_monitor.service`).
+   Luego configura `web_host = "127.0.0.1"` en `config.py` y reinicia ambos servicios (`sudo systemctl reload caddy && sudo systemctl restart web_monitor.service`).
 
 ---
 

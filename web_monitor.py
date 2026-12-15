@@ -99,6 +99,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     }
     .card.qso-active { border-color: rgba(34, 197, 94, 0.55); }
     .card.qso-paused { border-color: rgba(245, 158, 11, 0.45); }
+    .card.qso-linked { border-color: rgba(56, 189, 248, 0.4); }
 
     .card-head {
       display: flex; justify-content: space-between; align-items: center;
@@ -114,6 +115,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     .b-tx { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid var(--red); animation: pulse 1.2s infinite; }
     .b-qso { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
     .b-paused { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .b-linked { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
     .b-free { background: rgba(148, 163, 184, 0.12); color: var(--muted); border: 1px solid var(--card-border); }
     .b-local { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
     .b-estatico { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
@@ -146,6 +148,15 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
     .tg-info { font-size: 0.98rem; font-weight: 600; margin-bottom: 10px; color: #f8fafc; }
     .tg-empty { font-size: 0.9rem; color: var(--muted); padding: 10px 0; }
+    .linked-idle {
+      font-size: 0.84rem;
+      color: #bae6fd;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin: 8px 0;
+    }
 
     .rueda-box {
       background: rgba(15, 23, 42, 0.55);
@@ -280,7 +291,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     }
 
     function fmtHace(ts, ahora) {
-      if (!ts) return "-";
+      if (!ts) return "sin actividad reciente";
       const diff = Math.max(0, ahora - ts);
       if (diff < 60) return `hace ${diff}s`;
       if (diff < 3600) return `hace ${Math.floor(diff / 60)}m`;
@@ -311,6 +322,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       if (item.estado === "CONFIRMADO") return '<span class="badge b-qso">En QSO</span>';
       if (item.estado === "SOLICITADO") return '<span class="badge b-paused">Solicitado</span>';
       if (item.estado === "QSO_FINALIZADO") return '<span class="badge b-paused">TG Enlazado</span>';
+      if (item.estado === "ENLAZADO") return '<span class="badge b-linked">Enlazado</span>';
       return '<span class="badge b-free">Libre</span>';
     }
 
@@ -321,6 +333,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         ? "card qso-active"
         : item.estado === "QSO_FINALIZADO" || item.estado === "SOLICITADO"
         ? "card qso-paused"
+        : item.estado === "ENLAZADO"
+        ? "card qso-linked"
         : "card";
 
       const titulo = item.tipo === "slot"
@@ -353,7 +367,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         const participantes = item.participantes || [];
         let ruedaHtml = "";
         if (participantes.length > 0) {
-          const tituloRueda = item.estado === "QSO_FINALIZADO"
+          const tituloRueda = (item.estado === "QSO_FINALIZADO" || item.estado === "ENLAZADO")
             ? "🎧 Última rueda en este enlace"
             : "🎧 En la rueda (posiblemente a la escucha)";
           const chips = participantes.map(p => {
@@ -365,6 +379,12 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             <div class="rueda-box">
               <div class="rueda-label">${tituloRueda}</div>
               <div class="rueda-list">${chips}</div>
+            </div>
+          `;
+        } else if (item.estado === "ENLAZADO" && !item.tx_activo) {
+          ruedaHtml = `
+            <div class="linked-idle">
+              🔗 Conectado en BrandMeister · En espera de actividad
             </div>
           `;
         }
