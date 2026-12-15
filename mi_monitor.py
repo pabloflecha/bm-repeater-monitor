@@ -13,7 +13,8 @@ estado_ts = {}
 sesiones_tg_externo = {}
 loss_por_sesion = {}
 tgs_dinamicos_activos = set()
-paquetes_vistos = deque(maxlen=200)
+paquetes_vistos = deque(maxlen=500)
+sesiones_start_vistas = {}
 vigilante_iniciado = False
 
 # Caches y estado de enlaces confirmados vía API v2 de BrandMeister
@@ -334,11 +335,16 @@ def procesar_liberacion_dinamica(info, enlaces_actuales_rep=None, motivo_extra="
                 slot_txt=info["slot_txt"],
             )
 
-        if info["estado"] != "SOLICITADO" and info["cambios"] > info.get("cambios_guardados", 0):
+        if info["cambios"] > info.get("cambios_guardados", 0):
+            tipo_ev_lib = (
+                "TG dinámico (Solicitud)"
+                if info["estado"] == "SOLICITADO"
+                else "TG dinámico (Canal libre)"
+            )
             db.guardar_resumen_qso(
                 timestamp_fin=info["ultima_actividad"],
                 hora_utc=hora_fin,
-                tipo_evento="TG dinámico (Canal libre)",
+                tipo_evento=tipo_ev_lib,
                 rep_nombre=info["rep_nombre"],
                 slot_txt=info["slot_txt"],
                 tg=info["tg"],
@@ -982,11 +988,45 @@ def on_mqtt(data):
     tgs_fijos = getattr(cfg, "tg_estaticos", [])
     tgs_locales = getattr(cfg, "tg_locales", [9])
 
+    # Deduplicación temprana de Session-Stop (por SessionID y por firma física inicio/fin)
+    # para que cuando BrandMeister re-emita el cierre al descolgar un TG dinámico por timeout
+    # no dispare una falsa alarma de demora ni se procese dos veces.
+    huella_session = sesion_id if sesion_id else None
+    huella_firma = ("stop", rep_id, slot, tg, indicativo, inicio, fin)
+    if evento == "Session-Stop":
+        if (huella_session and huella_session in paquetes_vistos) or (huella_firma in paquetes_vistos):
+            return
+
+    if evento == "Session-Start" and rep_id in cfg.repeater and tg > 0 and tg != 4000:
+        sesiones_start_vistas[(rep_id, slot, tg, indicativo)] = ahora
+        if len(sesiones_start_vistas) > 200:
+            sesiones_start_vistas.pop(next(iter(sesiones_start_vistas)))
+
+    # Detectar si es el cierre diferido que BrandMeister suelta al caer un TG dinámico por inactividad
+    es_teardown_propio = False
+    if evento == "Session-Stop" and rep_id in cfg.repeater and tg > 0 and tg != 4000:
+        start_visto = sesiones_start_vistas.get((rep_id, slot, tg, indicativo), 0)
+        clave_slot_tmp = f"rep_{rep_id}_ts{slot}"
+        info_slot_tmp = estado_ts.get(clave_slot_tmp)
+        if (
+            (start_visto > 0 and (ahora - start_visto) <= (t_perdida + 180))
+            or (info_slot_tmp and info_slot_tmp.get("tg") == tg)
+        ):
+            es_teardown_propio = True
+
     marca_tiempo = inicio if evento == "Session-Start" else (fin if fin > 0 else inicio)
     if marca_tiempo > 0:
         lag = ahora - marca_tiempo
-        if not evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
-            return
+        if lag > max_lag and es_teardown_propio:
+            # No disparar falsa falla de BM ni descartar la transmisión de nuestra propia repetidora
+            if getattr(cfg, "verbose", False):
+                print(
+                    f"ℹ️ Cierre diferido de TG dinámico propio aceptado (Lag +{lag}s): TG {tg} ({indicativo})",
+                    flush=True,
+                )
+        else:
+            if not evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
+                return
 
     # Renovar temporizador de control web ÚNICAMENTE con actividad RF de nuestra repetidora,
     # ignorando el tráfico entrante desde internet para que un TG con mucho movimiento externo
@@ -1098,10 +1138,9 @@ def on_mqtt(data):
         return
 
     # A partir de aquí es Session-Stop
-    huella = sesion_id if sesion_id else (indicativo, tg, slot, inicio, fin)
-    if huella in paquetes_vistos:
-        return
-    paquetes_vistos.append(huella)
+    if huella_session:
+        paquetes_vistos.append(huella_session)
+    paquetes_vistos.append(huella_firma)
 
     duracion = max(0, fin - inicio)
     hora_utc = datetime.fromtimestamp(inicio, tz=timezone.utc).strftime("%H:%M:%S")
@@ -1113,6 +1152,9 @@ def on_mqtt(data):
 
     # 1. Tráfico originado en nuestra repetidora (RF)
     if rep_id in cfg.repeater:
+        marca_evento_rf = fin if fin > 0 else (inicio if inicio > 0 else ahora)
+        if marca_evento_rf > ahora or (ahora - marca_evento_rf) > (t_perdida + 300):
+            marca_evento_rf = ahora
         clave = f"rep_{rep_id}_ts{slot}"
         slot_txt = f"TS{slot}" if slot in (1, 2) else "Simplex"
         nombre_rep = rep_call or rep_nombres_cache.get(rep_id) or f"ID {rep_id}"
