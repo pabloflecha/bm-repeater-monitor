@@ -1,41 +1,58 @@
-# 📻 Monitor Inteligente de Repetidora DMR (BrandMeister -> Telegram)
+# 📻 Monitor Inteligente de Repetidora DMR (BrandMeister -> Telegram + Panel Web)
 
-Script en Python diseñado para correr en Raspberry Pi que monitorea en tiempo real el tráfico de repetidoras, hotspots y Talkgroups en la red **BrandMeister**, enviando notificaciones inteligentes a **Telegram** (chat privado o grupo).
+Sistema en Python diseñado para correr en **Raspberry Pi** que monitorea en tiempo real el tráfico de repetidoras, hotspots y Talkgroups en la red **BrandMeister**, enviando notificaciones inteligentes a **Telegram** y ofreciendo un **Panel Web en Vivo (Live View) con histórico de QSOs de 48 horas**.
 
-A diferencia de los monitores tradicionales que envían una alerta en cada cambio de PTT, este sistema utiliza una **máquina de estados independiente por ranura (`TS1` y `TS2`)** que distingue entre Talkgroups estáticos y dinámicos.
+A diferencia de los monitores tradicionales que envían una alerta en cada cambio de PTT, este sistema utiliza una **máquina de estados independiente por ranura (`TS1` y `TS2`)** que distingue entre Talkgroups estáticos, dinámicos, locales (como el TG 9) y externos.
 
 ---
 
 ## ✨ Características principales
 
 * **Separación independiente de ranuras (`TS1` y `TS2`):** La actividad en un slot no bloquea ni silencia las alertas del otro.
-* **Diferenciación de TGs Estáticos vs. Dinámicos:**
+* **Diferenciación de TGs Estáticos, Dinámicos y Locales:**
+  * **TG Local (ej. `TG 9`):** Se monitorea exclusivamente en RF de tu repetidora sin suscribirse al tráfico global de internet ni emitir avisos falsos de conexión/desconexión.
   * **TG Estático:** Reporta el inicio de actividad y el fin de la charla tras un tiempo de silencio, sin emitir falsos avisos de desconexión.
   * **TG Dinámico:** Detecta los 4 estados reales del enlace:
     1. 📡 **Pedido de conexión:** Toque corto de PTT menor a `tiempo_solicitud` (ej. `< 3s`).
     2. ✅ **Confirmación / Inicio de actividad:** Transmisión hablada (`>= 3s`) que confirma el QSO.
     3. ⏸️ **Actividad finalizada:** Silencio prolongado (`tiempo_fin_qso`) donde termina la charla pero el TG sigue enlazado.
     4. 🔌 **Conexión finalizada:** Liberación total del TS tras cumplirse el tiempo de caída dinámica de BrandMeister (`tiempo_perdida_tg + 60s`).
-* **Vigilancia de TG externo:** Avisa si alguien llama a un TG específico desde afuera cuando la repetidora no está conectada.
-* **Filtros anti-duplicados:** Evita mensajes repetidos o ecos del historial ante microcortes de red.
+* **Panel Web en Vivo + Histórico de 48 hs (`web_monitor.py`):**
+  * **Live View:** Muestra qué estación está modulando en vivo (`🔴 TX EN VIVO` con cronómetro), quiénes participan en la rueda actual (*posiblemente a la escucha*), señal en escala S / dBm y tasa de pérdida (`Loss %`).
+  * **Histórico de QSOs:** Guarda únicamente los resúmenes finales de cada rueda (sin saturar con cada cambio individual) y purga automáticamente los registros con más de 48 horas.
+* **Detección automática de demoras/fallas en BrandMeister:** Si el feed de BrandMeister supera el retraso configurado (`max_lag_segundos`), descarta los paquetes viejos, avisa por Telegram y muestra una alerta en el panel web; vuelve a notificar automáticamente cuando la red se normaliza.
+* **Vigilancia de TG externo:** Avisa si alguien llama a un TG específico desde internet cuando la repetidora no está conectada.
+* **Telemetría RF:** Convierte RSSI a escala S (`S1` a `S9+dB`) e incluye porcentaje de pérdida de paquetes (`Loss`).
+
+---
+
+## 🗂️ Estructura del proyecto
+
+| Archivo | Función |
+| :--- | :--- |
+| `mi_monitor.py` | Servicio principal: conecta al WebSocket de BrandMeister, gestiona estados, envía alertas a Telegram y sincroniza datos en SQLite. |
+| `web_monitor.py` | Servicio web independiente (Flask): sirve el dashboard **Live View** e **Histórico** y expone `/api/live` y `/api/historico`. |
+| `db.py` | Capa de acceso a la base de datos compartida **SQLite** (`monitor.db` en modo WAL para lectura/escritura simultánea). |
+| `diagnostico_bm.py` | Herramienta de consola para verificar reloj/NTP, configuración, base de datos y medir en vivo la demora (lag) de BrandMeister. |
+| `example_config.py` | Plantilla de configuración (debe copiarse como `config.py`). |
 
 ---
 
 ## 🛠️ Instalación en Raspberry Pi OS
 
 ### 1. Instalar dependencias del sistema
-Actualiza los repositorios e instala Git junto con las librerías necesarias de Python:
+Actualiza los repositorios e instala Git junto con todas las librerías necesarias de Python (incluyendo **`python3-flask`** para el monitor web; `sqlite3` ya viene integrado en Python):
 
 ```bash
-sudo apt update && sudo apt install -y git python3-socketio python3-websocket python3-requests
+sudo apt update && sudo apt install -y git python3-socketio python3-websocket python3-requests python3-flask
 ```
 
 ### 2. Clonar el repositorio
-Descarga el proyecto en tu carpeta personal (reemplaza `TU_USUARIO` y `TU_REPOSITORIO` por los tuyos):
+Descarga el proyecto en tu carpeta personal:
 
 ```bash
 cd ~
-git clone https://github.com bm_monitor
+git clone https://github.com/pabloflecha/bm-repeater-monitor.git bm_monitor
 cd bm_monitor
 ```
 
@@ -43,35 +60,50 @@ cd bm_monitor
 Crea tu archivo privado `config.py` a partir de la plantilla de ejemplo y edítalo con tus parámetros:
 
 ```bash
-cp config_ejemplo.py config.py
+cp example_config.py config.py
 nano config.py
 ```
 
 #### Variables principales en `config.py`:
-* `repeater`: Lista con el ID numérico de tu repetidora o hotspot (ej. `[748021]`).
-* `tg_estaticos`: Lista de TGs fijos que no deben reportar desconexión (ej. `[748021]`).
-* `talkgroups`: Lista de TGs externos a vigilar si la repetidora está desconectada.
-* `tiempo_solicitud`: Segundos límite para clasificar un toque como pedido de conexión (por defecto `3`).
-* `tiempo_fin_qso`: Segundos de silencio para dar por terminada una rueda (por defecto `300`).
-* `tiempo_perdida_tg`: Tiempo en segundos que tarda BrandMeister en soltar un TG dinámico (por defecto `600`).
-* `telegram_api_id`: Tu Chat ID personal o el ID negativo del grupo de Telegram.
-* `telegram_api_hash`: Token completo de tu bot generado con `@BotFather`.
+* **Repetidora y Talkgroups:**
+  * `repeater`: Lista con el ID numérico de tu repetidora o hotspot (ej. `[748021]`).
+  * `tg_estaticos`: Lista de TGs fijos que no deben reportar desconexión (ej. `[748021]`).
+  * `tg_locales`: Lista de TGs estrictamente locales (por defecto `[9]`). Solo se monitorean en RF de tu repetidora; nunca se suscriben por internet.
+  * `talkgroups`: Lista de TGs externos a vigilar por internet (**no incluir el `9` aquí**).
+  * `noisy_calls`: Lista de indicativos a ignorar (ej. balizas o pruebas).
+* **Tiempos y salud de red:**
+  * `min_duration`: Duración mínima en segundos de un PTT para TGs estáticos, locales o externos (por defecto `2`).
+  * `tiempo_solicitud`: Segundos límite para clasificar un toque como pedido de conexión (por defecto `3`).
+  * `tiempo_fin_qso`: Segundos de silencio para dar por terminada una rueda (por defecto `180`).
+  * `tiempo_perdida_tg`: Tiempo en segundos que tarda BrandMeister en soltar un TG dinámico (por defecto `600`).
+  * `max_lag_segundos`: Retraso máximo aceptable en segundos para paquetes de BrandMeister (por defecto `60`). Si se supera, se descartan eventos atrasados y se emite alerta de demora en Telegram y en la web.
+* **Telemetría y Telegram:**
+  * `s9_dbm`: Nivel de referencia en dBm para `S9` (por defecto `-73.0`).
+  * `telegram`: `True` para activar notificaciones por Telegram, `False` para desactivarlas.
+  * `telegram_api_id`: Tu Chat ID personal o el ID negativo del grupo de Telegram.
+  * `telegram_api_hash`: Token completo de tu bot generado con `@BotFather`.
+* **Panel Web e Histórico:**
+  * `web_titulo`: Título mostrado en el encabezado de la web (por defecto `"Monitor DMR BrandMeister"`).
+  * `web_host`: IP de escucha del servidor web (`"0.0.0.0"` para red local o `"127.0.0.1"` si usás proxy inverso con HTTPS).
+  * `web_port`: Puerto del panel web (por defecto `8080`).
+  * `historico_horas`: Horas de retención de los resúmenes de QSO en SQLite (por defecto `48`).
 
 Guarda los cambios en `nano` con `Ctrl + O`, `Enter` y sal con `Ctrl + X`.
 
 ---
 
-## 🚀 Ejecutar como servicio automático (`systemd`)
+## 🚀 Ejecutar como servicios automáticos (`systemd`)
 
-Para que el monitor se inicie solo al encender la Raspberry Pi y se reinicie automáticamente ante cualquier corte:
+El sistema corre en **dos servicios independientes** para que puedas reiniciar o actualizar el panel web sin cortar la conexión en tiempo real con BrandMeister.
 
-### 1. Crear el archivo de servicio
+### 1. Servicio del monitor principal (`mi_monitor.service`)
+Crea el archivo de servicio:
+
 ```bash
 sudo nano /etc/systemd/system/mi_monitor.service
 ```
 
-### 2. Pegar la configuración del servicio
-*(Reemplaza `user` por el nombre de tu usuario en la Raspberry Pi)*:
+Pega la siguiente configuración *(reemplaza `flecha` si tu usuario en la Raspberry Pi es otro)*:
 
 ```ini
 [Unit]
@@ -80,9 +112,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=user
-WorkingDirectory=/home/user/bm_monitor
-ExecStart=/usr/bin/python3 /home/user/bm_monitor/mi_monitor.py
+User=flecha
+WorkingDirectory=/home/flecha/bm_monitor
+ExecStart=/usr/bin/python3 /home/flecha/bm_monitor/mi_monitor.py
 Restart=always
 RestartSec=10
 
@@ -90,21 +122,92 @@ RestartSec=10
 WantedBy=multi-user.target
 ```
 
-Guarda y sal (`Ctrl + O`, `Enter`, `Ctrl + X`).
+### 2. Servicio del panel web (`web_monitor.service`)
+Crea el segundo archivo de servicio:
 
-### 3. Activar e iniciar el servicio
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable mi_monitor.service
-sudo systemctl start mi_monitor.service
+sudo nano /etc/systemd/system/web_monitor.service
 ```
 
-### Comandos útiles de mantenimiento
-* **Ver estado del servicio:** `sudo systemctl status mi_monitor.service`
-* **Ver registros en tiempo real:** `sudo journalctl -u mi_monitor.service -f`
+Pega la siguiente configuración:
+
+```ini
+[Unit]
+Description=Panel Web Monitor BrandMeister
+After=network-online.target mi_monitor.service
+Wants=network-online.target
+
+[Service]
+User=flecha
+WorkingDirectory=/home/flecha/bm_monitor
+ExecStart=/usr/bin/python3 /home/flecha/bm_monitor/web_monitor.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 3. Activar e iniciar ambos servicios
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now mi_monitor.service web_monitor.service
+```
+
+Una vez iniciado, podés abrir el panel desde cualquier navegador en tu red local entrando a:
+`http://<IP_DE_TU_RASPBERRY>:8080`
+
+---
+
+## 🌐 Acceso externo con DDNS y HTTPS (Opcional)
+
+Si tenés IP pública dinámica y querés publicar el panel web en internet de forma segura con certificado SSL automático:
+
+1. **DDNS (ej. DuckDNS):** Configurá una tarea en `crontab -e` para actualizar tu dominio cada 5 minutos:
+   ```bash
+   */5 * * * * curl -s "https://www.duckdns.org/update?domains=TU_DOMINIO&token=TU_TOKEN&ip=" >/dev/null 2>&1
+   ```
+2. **Router:** Fijá la IP local de la Raspberry Pi y redirigí los puertos externos **80** y **443** (TCP) hacia ella.
+3. **Proxy inverso con HTTPS (`Caddy`):**
+   ```bash
+   sudo apt install -y caddy
+   ```
+   Edita `/etc/caddy/Caddyfile` dejando:
+   ```caddy
+   TU_DOMINIO.duckdns.org {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+   Luego cambia `web_host = "127.0.0.1"` en `config.py` y reinicia ambos servicios (`sudo systemctl reload caddy && sudo systemctl restart web_monitor.service`).
+
+---
+
+## 🔍 Diagnóstico y mantenimiento
+
+### Script de diagnóstico (`diagnostico_bm.py`)
+Si notas que no llegan alertas o sospechas que BrandMeister está con demora en la entrega de paquetes, ejecuta el script de diagnóstico (no hace falta detener los servicios):
+
+```bash
+cd ~/bm_monitor
+python3 diagnostico_bm.py --canary
+```
+
+Este comando verifica la sincronización horaria (NTP) de la Raspberry Pi, la base de datos SQLite y mide en tiempo real el atraso (`Lag`) de tu repetidora y del tráfico global (`TG 91`), indicando si algún paquete fue descartado y el motivo exacto.
+
+### Comandos útiles de `systemd` y Git
+* **Ver estado de los servicios:**
+  ```bash
+  sudo systemctl status mi_monitor.service web_monitor.service
+  ```
+* **Ver registros en tiempo real:**
+  ```bash
+  sudo journalctl -u mi_monitor.service -f
+  sudo journalctl -u web_monitor.service -f
+  ```
 * **Actualizar el código desde GitHub:**
   ```bash
-  cd ~/bm_monitor && git pull && sudo systemctl restart mi_monitor.service
+  cd ~/bm_monitor && git pull && sudo systemctl restart mi_monitor.service web_monitor.service
   ```
 
 ---
