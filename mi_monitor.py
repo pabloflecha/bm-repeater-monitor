@@ -564,7 +564,6 @@ def evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
 
     return True
 
-
 def rssi_a_escala_s(rssi):
     try:
         val = float(rssi)
@@ -989,13 +988,11 @@ def on_mqtt(data):
         if not evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
             return
 
-    # Renovar temporizador de control web si hay actividad en ese TG/slot
+    # Renovar temporizador de control web ÚNICAMENTE con actividad RF de nuestra repetidora,
+    # ignorando el tráfico entrante desde internet para que un TG con mucho movimiento externo
+    # no mantenga el enlace activo indefinidamente si nadie modula localmente por radio.
     if rep_id in cfg.repeater and slot in (1, 2) and tg > 0 and tg != 4000:
         db.renovar_control_enlace(f"rep_{rep_id}_ts{slot}", tg, ahora, ctrl_mins)
-    elif tg > 0 and tg not in tgs_locales:
-        for clave_c, ctrl_item in db.obtener_todos_controles().items():
-            if int(ctrl_item.get("tg") or 0) == tg:
-                db.renovar_control_enlace(clave_c, tg, ahora, ctrl_mins)
 
     # 0. Evento en tiempo real (PTT apretado) -> solo para el Live View web
     if evento == "Session-Start":
