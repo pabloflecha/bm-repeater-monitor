@@ -32,6 +32,10 @@ bm_ultimo_detalle = ""
 bm_ultimo_sync_db = 0
 
 
+def obtener_bm_api_key():
+    return (getattr(cfg, "bm_api_key", "") or "").strip()
+
+
 def formatear_duracion_humana(segundos):
     segundos = max(0, int(segundos))
     if segundos < 60:
@@ -96,7 +100,7 @@ def obtener_nombre_tg_bm(tg):
 def consultar_enlaces_bm_rep(rep_id):
     """
     Consulta GET /v2/device/{rep_id}/talkgroup en BrandMeister.
-    Devuelve (True, {slot: tg}) si la API respondió correctamente,
+    Devuelve (True, {slot: [tg1, tg2, ...]}) si la API respondió correctamente,
     o (False, {}) si hubo error de red/HTTP.
     """
     rep_id = int(rep_id)
@@ -127,9 +131,134 @@ def consultar_enlaces_bm_rep(rep_id):
             continue
         if tg <= 0 or tg in tgs_locales:
             continue
-        enlaces_por_slot[slot] = tg
+        enlaces_por_slot.setdefault(slot, [])
+        if tg not in enlaces_por_slot[slot]:
+            enlaces_por_slot[slot].append(tg)
 
     return True, enlaces_por_slot
+
+
+def elegir_tg_principal_slot(lista_tgs, clave):
+    if not lista_tgs:
+        return 0
+    ctrl = db.obtener_control_enlace(clave)
+    if ctrl and int(ctrl.get("tg") or 0) in lista_tgs:
+        return int(ctrl["tg"])
+    return int(lista_tgs[-1])
+
+
+def desvincular_tg_bm_api(rep_id, slot, tg, hacer_drop=True):
+    """
+    Elimina un TG de la configuración del repetidor en BrandMeister (DELETE)
+    y fuerza dropDynamicGroups en el slot indicado.
+    Protege automáticamente cualquier TG listado en cfg.tg_estaticos.
+    """
+    api_key = obtener_bm_api_key()
+    if not api_key:
+        return False
+
+    tgs_fijos = set(getattr(cfg, "tg_estaticos", []))
+    rep_id = int(rep_id)
+    slot = int(slot)
+    tg = int(tg)
+
+    if tg in tgs_fijos:
+        print(f"🛡️ TG {tg} está en tg_estaticos; se omite borrado en API BM.", flush=True)
+        return False
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+    }
+    ok_del = False
+    try:
+        url_del = f"https://api.brandmeister.network/v2/device/{rep_id}/talkgroup/{slot}/{tg}"
+        r = requests.delete(url_del, headers=headers, timeout=8)
+        ok_del = r.status_code in (200, 201, 204, 404)
+        if not ok_del:
+            print(f"[Error API BM DELETE {rep_id} TS{slot} TG {tg}] HTTP {r.status_code}: {r.text}", flush=True)
+    except Exception as e:
+        print(f"[Error red API BM DELETE] {e}", flush=True)
+
+    if hacer_drop:
+        try:
+            url_drop = f"https://api.brandmeister.network/v2/device/{rep_id}/action/dropDynamicGroups/{slot}"
+            requests.get(url_drop, headers=headers, timeout=8)
+        except Exception as e:
+            if getattr(cfg, "verbose", False):
+                print(f"[Aviso dropDynamicGroups {rep_id} TS{slot}] {e}", flush=True)
+
+    return ok_del
+
+
+def verificar_controles_web_expirados(ahora):
+    api_key = obtener_bm_api_key()
+    expirados = db.obtener_controles_expirados(ahora)
+    if not expirados:
+        return
+
+    tgs_fijos = set(getattr(cfg, "tg_estaticos", []))
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+    hora_actual_utc = datetime.fromtimestamp(ahora, tz=timezone.utc).strftime("%H:%M:%S")
+
+    for ctrl in expirados:
+        # No cortar en medio de una transmisión en vivo
+        if int(ctrl.get("tx_activo") or 0) == 1:
+            continue
+
+        clave = ctrl["clave"]
+        rep_id = int(ctrl["rep_id"])
+        slot = int(ctrl["slot"])
+        tg = int(ctrl["tg"])
+        slot_txt = ctrl.get("slot_txt") or (f"TS{slot}" if slot in (1, 2) else "Simplex")
+        rep_nombre = ctrl.get("rep_nombre") or obtener_info_repetidora_bm(rep_id)
+        tg_nombre = (ctrl.get("tg_nombre") or ctrl.get("vivo_tg_nombre") or obtener_nombre_tg_bm(tg)).strip()
+
+        db.eliminar_control_enlace(clave)
+        estado_ts.pop(clave, None)
+        tgs_enlazados_bm.pop((rep_id, slot), None)
+        desuscribir_tg_dinamico_si_libre(tg)
+
+        if api_key and tg not in tgs_fijos:
+            desvincular_tg_bm_api(rep_id, slot, tg, hacer_drop=True)
+
+        # Verificar si en ese slot quedó algún TG estático subyacente
+        ok_api, enlaces_rep = consultar_enlaces_bm_rep(rep_id)
+        tgs_restantes = enlaces_rep.get(slot, []) if ok_api else []
+        tg_remanente = elegir_tg_principal_slot(tgs_restantes, clave)
+
+        if tg_remanente > 0:
+            tgs_enlazados_bm[(rep_id, slot)] = tg_remanente
+            db.sincronizar_slot_enlazado(
+                clave=clave,
+                rep_id=rep_id,
+                rep_nombre=rep_nombre,
+                slot=slot,
+                slot_txt=slot_txt,
+                tg=tg_remanente,
+                tg_nombre=obtener_nombre_tg_bm(tg_remanente),
+                tg_tipo=clasificar_tg(tg_remanente, tgs_fijos, tgs_locales),
+                mantener_rueda=False,
+            )
+        else:
+            db.marcar_slot_libre(
+                clave,
+                rep_id=rep_id,
+                rep_nombre=rep_nombre,
+                slot=slot,
+                slot_txt=slot_txt,
+            )
+
+        if api_key and tg not in tgs_fijos:
+            tg_label = f"{tg} - {tg_nombre}" if tg_nombre else str(tg)
+            texto = (
+                f"⏱️ Desconexión automática por inactividad (Control Web)\n"
+                f"🗼 Repetidora: {rep_nombre} | 🔀 {slot_txt}\n"
+                f"📢 TG liberado: {tg_label}\n"
+                f"🕒 {hora_actual_utc} UTC"
+            )
+            print(f"⏱️ Control Web expirado en {rep_nombre} [{slot_txt}]: TG {tg} liberado", flush=True)
+            enviar_telegram(texto)
 
 
 def procesar_liberacion_dinamica(info, enlaces_actuales_rep=None, motivo_extra=""):
@@ -148,9 +277,11 @@ def procesar_liberacion_dinamica(info, enlaces_actuales_rep=None, motivo_extra="
     slot = int(info.get("slot", 0))
     tg_reemplazo = 0
     if isinstance(enlaces_actuales_rep, dict):
-        tg_cand = int(enlaces_actuales_rep.get(slot) or 0)
-        if tg_cand > 0 and tg_cand != info["tg"]:
-            tg_reemplazo = tg_cand
+        lista_slot = enlaces_actuales_rep.get(slot, [])
+        for cand in lista_slot:
+            if int(cand) > 0 and int(cand) != info["tg"]:
+                tg_reemplazo = int(cand)
+                break
 
     hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
     lista_calls = ", ".join(info["participantes"])
@@ -243,13 +374,6 @@ def sincronizar_enlaces_bm(forzar=False):
         if not ok:
             continue
 
-        # Actualizar mapa en memoria para esta repetidora
-        for k in list(tgs_enlazados_bm.keys()):
-            if k[0] == rep_id and k[1] not in enlaces_por_slot:
-                tgs_enlazados_bm.pop(k, None)
-        for slot, tg in enlaces_por_slot.items():
-            tgs_enlazados_bm[(rep_id, slot)] = tg
-
         slots_a_revisar = [1, 2]
         if 0 in enlaces_por_slot:
             slots_a_revisar.append(0)
@@ -257,18 +381,32 @@ def sincronizar_enlaces_bm(forzar=False):
         for slot in slots_a_revisar:
             clave = f"rep_{rep_id}_ts{slot}"
             slot_txt = f"TS{slot}" if slot in (1, 2) else "Simplex"
+            lista_tgs_slot = enlaces_por_slot.get(slot, [])
+            tg_bm = elegir_tg_principal_slot(lista_tgs_slot, clave)
             info_activa = estado_ts.get(clave)
+            ctrl_web = db.obtener_control_enlace(clave)
 
-            # Si tenemos un TG dinámico en seguimiento y ya pasaron >= 30s desde el último PTT RF
-            # (margen para que BM registre enlaces recién pedidos), verificar si BM lo soltó antes de tiempo
+            if tg_bm > 0:
+                tgs_enlazados_bm[(rep_id, slot)] = tg_bm
+            else:
+                tgs_enlazados_bm.pop((rep_id, slot), None)
+
+            # Si había un control web activo hace >= 15s y ya no está en BM (ej. borrado desde SelfCare)
+            if ctrl_web and (ahora - int(ctrl_web.get("creado_en") or 0)) >= 15:
+                if int(ctrl_web["tg"]) not in lista_tgs_slot:
+                    db.eliminar_control_enlace(clave)
+                    desuscribir_tg_dinamico_si_libre(int(ctrl_web["tg"]))
+                    ctrl_web = None
+
+            # Si tenemos un TG dinámico en seguimiento y ya pasaron >= 30s desde el último PTT RF,
+            # verificar si BM lo soltó antes de tiempo
             if (
                 info_activa
                 and info_activa["tg"] not in tgs_fijos
                 and info_activa["tg"] not in tgs_locales
                 and (ahora - info_activa["ultima_actividad_rf"]) >= 30
             ):
-                tg_en_bm = int(enlaces_por_slot.get(slot) or 0)
-                if tg_en_bm != info_activa["tg"]:
+                if info_activa["tg"] not in lista_tgs_slot:
                     liberado = estado_ts.pop(clave)
                     liberado["clave"] = clave
                     procesar_liberacion_dinamica(
@@ -278,18 +416,19 @@ def sincronizar_enlaces_bm(forzar=False):
                     )
                     continue
 
-            if slot in enlaces_por_slot:
-                tg_bm = enlaces_por_slot[slot]
+            if tg_bm > 0:
                 tg_tipo = clasificar_tg(tg_bm, tgs_fijos, tgs_locales)
 
-                if tg_tipo == "DINAMICO":
+                if tg_tipo == "DINAMICO" or (ctrl_web and int(ctrl_web["tg"]) == tg_bm):
                     suscribir_tg_dinamico(tg_bm)
 
                 if info_activa and info_activa["estado"] in ("CONFIRMADO", "SOLICITADO"):
                     continue
 
                 tg_nombre = ""
-                if info_activa and info_activa["tg"] == tg_bm and info_activa.get("tg_nombre"):
+                if ctrl_web and int(ctrl_web["tg"]) == tg_bm and ctrl_web.get("tg_nombre"):
+                    tg_nombre = ctrl_web["tg_nombre"]
+                if not tg_nombre and info_activa and info_activa["tg"] == tg_bm and info_activa.get("tg_nombre"):
                     tg_nombre = info_activa["tg_nombre"]
                 if not tg_nombre:
                     tg_nombre = obtener_nombre_tg_bm(tg_bm)
@@ -531,14 +670,15 @@ def desuscribir_tg_dinamico_si_libre(tg):
         return
     sigue_en_uso = any(info["tg"] == tg for info in estado_ts.values())
     sigue_enlazado_bm = any(tg_bm == tg for tg_bm in tgs_enlazados_bm.values())
-    if not sigue_en_uso and not sigue_enlazado_bm:
+    controles = db.obtener_todos_controles()
+    sigue_control_web = any(int(c.get("tg") or 0) == tg for c in controles.values())
+    if not sigue_en_uso and not sigue_enlazado_bm and not sigue_control_web:
         tgs_dinamicos_activos.discard(tg)
         try:
             sio.emit("leave", f"dst_{tg}")
             print(f"➖ Desuscrito de TG dinámico {tg}", flush=True)
         except Exception as e:
             print(f"[Error desuscribiendo TG {tg}] {e}", flush=True)
-
 
 def vigilar_timeouts():
     print("⏱️ Vigilante de estados (Estáticos + Dinámicos + Locales + API BM) iniciado.", flush=True)
@@ -558,6 +698,7 @@ def vigilar_timeouts():
 
         try:
             db.limpiar_tx_colgados(max(180, max_lag + 120))
+            verificar_controles_web_expirados(ahora)
             if ciclos % 6 == 0 and not bm_en_falla:
                 db.actualizar_estado_bm(
                     en_falla=False,
@@ -578,7 +719,9 @@ def vigilar_timeouts():
             info = estado_ts[clave]
             inactividad_rf = ahora - info["ultima_actividad_rf"]
             inactividad_total = ahora - info["ultima_actividad"]
-            es_sin_desconexion = (info["tg"] in tgs_fijos) or (info["tg"] in tgs_locales)
+            ctrl_web = db.obtener_control_enlace(clave)
+            es_controlado_web = bool(ctrl_web and int(ctrl_web.get("tg") or 0) == info["tg"])
+            es_sin_desconexion = (info["tg"] in tgs_fijos) or (info["tg"] in tgs_locales) or es_controlado_web
 
             if es_sin_desconexion:
                 if inactividad_total >= t_fin_qso:
@@ -598,15 +741,14 @@ def vigilar_timeouts():
                         ok_api, enlaces_rep = cache_consultas_rep[rep_id_ev]
 
                         if ok_api:
-                            # Actualizar mapa en memoria para este repetidor
-                            for k in list(tgs_enlazados_bm.keys()):
-                                if k[0] == rep_id_ev and k[1] not in enlaces_rep:
-                                    tgs_enlazados_bm.pop(k, None)
-                            for s_k, tg_v in enlaces_rep.items():
-                                tgs_enlazados_bm[(rep_id_ev, s_k)] = tg_v
+                            lista_slot = enlaces_rep.get(slot_ev, [])
+                            tg_prin = elegir_tg_principal_slot(lista_slot, clave)
+                            if tg_prin > 0:
+                                tgs_enlazados_bm[(rep_id_ev, slot_ev)] = tg_prin
+                            else:
+                                tgs_enlazados_bm.pop((rep_id_ev, slot_ev), None)
 
-                            if int(enlaces_rep.get(slot_ev) or 0) == info["tg"]:
-                                # BrandMeister TODAVÍA mantiene el TG enlazado: no emitir falsa desconexión
+                            if info["tg"] in lista_slot:
                                 if (ahora - info.get("ultimo_aviso_retenido", 0)) >= 120:
                                     info["ultimo_aviso_retenido"] = ahora
                                     print(
@@ -616,7 +758,6 @@ def vigilar_timeouts():
                                     )
                                 continue
                             else:
-                                # API BM confirma que el TG se desconectó (o cambió a otro)
                                 liberado = estado_ts.pop(clave)
                                 liberado["clave"] = clave
                                 liberado["enlaces_actuales_rep"] = enlaces_rep
@@ -624,7 +765,6 @@ def vigilar_timeouts():
                                 ts_liberados.append(liberado)
                                 continue
                         else:
-                            # Si la API no responde, esperar hasta t_cierre + 180s antes de aplicar respaldo teórico
                             if inactividad_rf < (t_cierre + 180):
                                 continue
 
@@ -655,12 +795,18 @@ def vigilar_timeouts():
             lista_calls = ", ".join(info["participantes"])
             rf_ultimo = info.get("ultimo_rf", "")
             rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
+            ctrl_web = db.obtener_control_enlace(info["clave"])
+            es_ctrl_web = bool(ctrl_web and int(ctrl_web.get("tg") or 0) == info["tg"])
+
             if info["tg"] in tgs_locales:
                 estado_enlace = "TG local (solo RF)"
                 tipo_evento = "TG local (solo RF)"
             elif info["tg"] in tgs_fijos:
                 estado_enlace = "TG estático permanece conectado"
                 tipo_evento = "TG estático"
+            elif es_ctrl_web:
+                estado_enlace = "TG enlazado por Control Web"
+                tipo_evento = "TG Control Web"
             else:
                 estado_enlace = "TG dinámico aún enlazado"
                 tipo_evento = "TG dinámico (Fin de QSO)"
@@ -694,6 +840,7 @@ def vigilar_timeouts():
                 slot_ev = int(info.get("slot", 0))
                 sigue_enlazado = (
                     info["tg"] in tgs_fijos
+                    or es_ctrl_web
                     or tgs_enlazados_bm.get((rep_id_ev, slot_ev)) == info["tg"]
                 )
 
@@ -776,7 +923,6 @@ def vigilar_timeouts():
             except Exception as e:
                 print(f"[Error DB TG externo] {e}", flush=True)
 
-        # Sincronizar estado real de enlaces (estáticos y dinámicos) con la API v2 de BrandMeister
         sincronizar_enlaces_bm(forzar=False)
 
 
@@ -863,6 +1009,7 @@ def on_mqtt(data):
     ahora = int(time.time())
     max_lag = int(getattr(cfg, "max_lag_segundos", 60))
     t_perdida = int(getattr(cfg, "tiempo_perdida_tg", 600))
+    ctrl_mins = int(getattr(cfg, "control_tiempo_minutos", 15))
     tgs_fijos = getattr(cfg, "tg_estaticos", [])
     tgs_locales = getattr(cfg, "tg_locales", [9])
 
@@ -872,12 +1019,19 @@ def on_mqtt(data):
         if not evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
             return
 
+    # Renovar temporizador de control web si hay actividad en ese TG/slot
+    if rep_id in cfg.repeater and slot in (1, 2) and tg > 0 and tg != 4000:
+        db.renovar_control_enlace(f"rep_{rep_id}_ts{slot}", tg, ahora, ctrl_mins)
+    elif tg > 0 and tg not in tgs_locales:
+        for clave_c, ctrl_item in db.obtener_todos_controles().items():
+            if int(ctrl_item.get("tg") or 0) == tg:
+                db.renovar_control_enlace(clave_c, tg, ahora, ctrl_mins)
+
     # 0. Evento en tiempo real (PTT apretado) -> solo para el Live View web
     if evento == "Session-Start":
         if tg <= 0 or tg == 4000:
             return
 
-        # Si hay algo de lag aceptable (>15s), usar 'ahora' para que el reloj en vivo no expire de inmediato
         tx_inicio_vivo = ahora if (inicio <= 0 or (ahora - inicio) > 15) else inicio
 
         if rep_id in cfg.repeater:
@@ -904,11 +1058,11 @@ def on_mqtt(data):
                 print(f"[Error DB Session-Start RF] {e}", flush=True)
             return
 
-        # Ignorar tráfico de internet en TGs estrictamente locales
         if tg in tgs_locales:
             return
 
         if tg in tgs_dinamicos_activos:
+            controles_act = db.obtener_todos_controles()
             for clave, info in estado_ts.items():
                 if info["tg"] == tg and (ahora - info["ultima_actividad_rf"]) < t_perdida:
                     try:
@@ -929,6 +1083,30 @@ def on_mqtt(data):
                         )
                     except Exception as e:
                         print(f"[Error DB Session-Start Dinámico] {e}", flush=True)
+
+            # También actualizar tarjetas enlazadas por Control Web sin actividad previa en estado_ts
+            for clave_c, ctrl_c in controles_act.items():
+                if int(ctrl_c.get("tg") or 0) == tg and clave_c not in estado_ts:
+                    rep_c = int(ctrl_c["rep_id"])
+                    slot_c = int(ctrl_c["slot"])
+                    try:
+                        db.registrar_tx_inicio(
+                            clave=clave_c,
+                            tipo="slot",
+                            rep_id=rep_c,
+                            rep_nombre=obtener_info_repetidora_bm(rep_c),
+                            slot=slot_c,
+                            slot_txt=f"TS{slot_c}" if slot_c in (1, 2) else "Simplex",
+                            tg=tg,
+                            tg_nombre=tg_nombre or ctrl_c.get("tg_nombre") or obtener_nombre_tg_bm(tg),
+                            tg_tipo="DINAMICO",
+                            tx_indicativo=indicativo,
+                            tx_nombre=nombre,
+                            tx_origen="NET",
+                            tx_inicio=tx_inicio_vivo,
+                        )
+                    except Exception as e:
+                        print(f"[Error DB Session-Start ControlWeb] {e}", flush=True)
             return
 
         if tg in cfg.talkgroups:
@@ -976,7 +1154,16 @@ def on_mqtt(data):
         # Manejo de desconexión explícita con TG 4000
         if tg == 4000:
             actual = estado_ts.pop(clave, None)
+            ctrl_web = db.obtener_control_enlace(clave)
             tgs_enlazados_bm.pop((rep_id, slot), None)
+
+            if ctrl_web:
+                tg_ctrl = int(ctrl_web["tg"])
+                db.eliminar_control_enlace(clave)
+                desuscribir_tg_dinamico_si_libre(tg_ctrl)
+                if tg_ctrl not in tgs_fijos:
+                    desvincular_tg_bm_api(rep_id, slot, tg_ctrl, hacer_drop=True)
+
             if actual and actual["tg"] not in tgs_fijos and actual["tg"] not in tgs_locales:
                 tg_anterior = actual["tg"]
                 desuscribir_tg_dinamico_si_libre(tg_anterior)
@@ -1013,6 +1200,23 @@ def on_mqtt(data):
                         )
                 except Exception as e:
                     print(f"[Error DB TG 4000] {e}", flush=True)
+            elif ctrl_web:
+                tg_ctrl = int(ctrl_web["tg"])
+                tg_ctrl_nombre = ctrl_web.get("tg_nombre") or obtener_nombre_tg_bm(tg_ctrl)
+                texto = (
+                    f"🔌 Desconexión manual de TG Control Web (TG 4000)\n"
+                    f"🗼 Repetidora: {nombre_rep} | 🔀 {slot_txt}\n"
+                    f"📢 TG liberado: {tg_ctrl} - {tg_ctrl_nombre}\n"
+                    f"👤 Desconectó: {usuario_txt}\n"
+                    f"🕒 {hora_utc} UTC"
+                )
+                print(f"🔌 TG 4000 liberó enlace Control Web TG {tg_ctrl} en {nombre_rep} [{slot_txt}]", flush=True)
+                enviar_telegram(texto)
+                try:
+                    db.marcar_slot_libre(clave, rep_id=rep_id, rep_nombre=nombre_rep, slot=slot, slot_txt=slot_txt)
+                except Exception:
+                    pass
+                sio.start_background_task(sincronizar_enlaces_bm, True)
             else:
                 try:
                     db.detener_tx(clave)
@@ -1161,10 +1365,12 @@ def on_mqtt(data):
     if tg in tgs_locales:
         return
 
-    # 2. Tráfico entrante desde internet hacia un TG dinámico actualmente enlazado en la repetidora
+    # 2. Tráfico entrante desde internet hacia un TG dinámico o controlado por web enlazado en la repetidora
     if tg in tgs_dinamicos_activos:
+        atendido = False
         for clave, info in estado_ts.items():
             if info["tg"] == tg and (ahora - info["ultima_actividad_rf"]) < t_perdida:
+                atendido = True
                 if duracion < cfg.min_duration:
                     try:
                         db.detener_tx(clave)
@@ -1217,6 +1423,66 @@ def on_mqtt(data):
                     enviar_telegram(texto)
                 elif cfg.verbose:
                     print(f"🌐 Cambio internet en TG dinámico {tg}: {indicativo} ({duracion}s)", flush=True)
+
+        # Si está enlazado vía Control Web sin sesión RF previa, crear la sesión en estado_ts para registrar la rueda
+        if not atendido:
+            for clave_c, ctrl_c in db.obtener_todos_controles().items():
+                if int(ctrl_c.get("tg") or 0) == tg:
+                    if duracion < cfg.min_duration:
+                        try:
+                            db.detener_tx(clave_c)
+                        except Exception:
+                            pass
+                        continue
+                    rep_c = int(ctrl_c["rep_id"])
+                    slot_c = int(ctrl_c["slot"])
+                    slot_txt_c = f"TS{slot_c}" if slot_c in (1, 2) else "Simplex"
+                    nombre_rep_c = obtener_info_repetidora_bm(rep_c)
+                    tg_nom_c = tg_nombre or ctrl_c.get("tg_nombre") or obtener_nombre_tg_bm(tg)
+                    etiqueta_ext = f"{indicativo} (net)"
+                    estado_ts[clave_c] = {
+                        "estado": "CONFIRMADO",
+                        "rep_id": rep_c,
+                        "slot": slot_c,
+                        "tg": tg,
+                        "tg_nombre": tg_nom_c,
+                        "rep_nombre": nombre_rep_c,
+                        "slot_txt": slot_txt_c,
+                        "ultima_actividad": ahora,
+                        "ultima_actividad_rf": ahora,
+                        "participantes": [etiqueta_ext],
+                        "cambios": 1,
+                        "cambios_guardados": 0,
+                        "ultimo_rf": rf_txt,
+                        "aviso_internet_enviado": True,
+                    }
+                    try:
+                        db.sincronizar_estado_vivo(
+                            clave=clave_c,
+                            tipo="slot",
+                            rep_id=rep_c,
+                            rep_nombre=nombre_rep_c,
+                            slot=slot_c,
+                            slot_txt=slot_txt_c,
+                            tg=tg,
+                            tg_nombre=tg_nom_c,
+                            tg_tipo="DINAMICO",
+                            estado="CONFIRMADO",
+                            participantes=[etiqueta_ext],
+                            cambios=1,
+                            ultimo_rf=rf_txt,
+                            ultima_actividad=ahora,
+                        )
+                    except Exception as e:
+                        print(f"[Error DB sync ControlWeb Net] {e}", flush=True)
+                    texto = (
+                        f"🌐 Actividad en TG Control Web (por internet)\n"
+                        f"🗼 Repetidora: {nombre_rep_c} | 🔀 {slot_txt_c}\n"
+                        f"📢 TG {tg} - {tg_nom_c}\n"
+                        f"👤 {usuario_txt}\n"
+                        f"⏱️ {duracion} seg | 🕒 {hora_utc} UTC"
+                    )
+                    enviar_telegram(texto)
         return
 
     # 3. Tráfico desde internet en los TGs fijos vigilados por configuración (cfg.talkgroups)

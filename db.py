@@ -83,6 +83,115 @@ def inicializar_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS control_enlaces (
+                clave TEXT PRIMARY KEY,
+                rep_id INTEGER NOT NULL,
+                slot INTEGER NOT NULL,
+                tg INTEGER NOT NULL,
+                tg_nombre TEXT DEFAULT '',
+                creado_en INTEGER NOT NULL,
+                ultima_actividad INTEGER NOT NULL,
+                expira_en INTEGER NOT NULL,
+                ultimo_cambio_en INTEGER NOT NULL
+            )
+            """
+        )
+
+
+def registrar_control_enlace(rep_id, slot, tg, tg_nombre="", duracion_minutos=15):
+    ahora = int(time.time())
+    rep_id = int(rep_id)
+    slot = int(slot)
+    tg = int(tg)
+    clave = f"rep_{rep_id}_ts{slot}"
+    duracion_seg = max(0, int(duracion_minutos or 0)) * 60
+    expira_en = (ahora + duracion_seg) if duracion_seg > 0 else 0
+
+    with _conectar() as conn:
+        conn.execute(
+            """
+            INSERT INTO control_enlaces (
+                clave, rep_id, slot, tg, tg_nombre,
+                creado_en, ultima_actividad, expira_en, ultimo_cambio_en
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(clave) DO UPDATE SET
+                rep_id = excluded.rep_id,
+                slot = excluded.slot,
+                tg = excluded.tg,
+                tg_nombre = CASE WHEN excluded.tg_nombre != '' THEN excluded.tg_nombre ELSE control_enlaces.tg_nombre END,
+                creado_en = excluded.creado_en,
+                ultima_actividad = excluded.ultima_actividad,
+                expira_en = excluded.expira_en,
+                ultimo_cambio_en = excluded.ultimo_cambio_en
+            """,
+            (clave, rep_id, slot, tg, tg_nombre or "", ahora, ahora, expira_en, ahora),
+        )
+
+
+def renovar_control_enlace(clave, tg, ahora=None, duracion_minutos=15):
+    ahora = int(ahora or time.time())
+    tg = int(tg or 0)
+    duracion_seg = max(0, int(duracion_minutos or 0)) * 60
+    expira_en = (ahora + duracion_seg) if duracion_seg > 0 else 0
+
+    with _conectar() as conn:
+        conn.execute(
+            """
+            UPDATE control_enlaces
+            SET ultima_actividad = ?,
+                expira_en = ?
+            WHERE clave = ? AND tg = ?
+            """,
+            (ahora, expira_en, clave, tg),
+        )
+
+
+def obtener_control_enlace(clave):
+    try:
+        with _conectar() as conn:
+            fila = conn.execute(
+                "SELECT * FROM control_enlaces WHERE clave = ?",
+                (clave,),
+            ).fetchone()
+        return dict(fila) if fila else None
+    except Exception:
+        return None
+
+
+def obtener_todos_controles():
+    try:
+        with _conectar() as conn:
+            filas = conn.execute(
+                "SELECT * FROM control_enlaces ORDER BY rep_id ASC, slot ASC"
+            ).fetchall()
+        return {f["clave"]: dict(f) for f in filas}
+    except Exception:
+        return {}
+
+
+def obtener_controles_expirados(ahora=None):
+    ahora = int(ahora or time.time())
+    try:
+        with _conectar() as conn:
+            filas = conn.execute(
+                """
+                SELECT c.*, e.tx_activo, e.rep_nombre, e.slot_txt, e.tg_nombre AS vivo_tg_nombre
+                FROM control_enlaces c
+                LEFT JOIN estado_vivo e ON e.clave = c.clave
+                WHERE c.expira_en > 0 AND c.expira_en <= ?
+                """,
+                (ahora,),
+            ).fetchall()
+        return [dict(f) for f in filas]
+    except Exception:
+        return []
+
+
+def eliminar_control_enlace(clave):
+    with _conectar() as conn:
+        conn.execute("DELETE FROM control_enlaces WHERE clave = ?", (clave,))
 
 
 def actualizar_estado_bm(
@@ -559,6 +668,9 @@ def guardar_resumen_qso(
 
 def obtener_estado_vivo():
     ahora = int(time.time())
+    controles = obtener_todos_controles()
+    tgs_fijos = set(getattr(cfg, "tg_estaticos", []) if cfg is not None else [])
+
     with _conectar() as conn:
         filas = conn.execute(
             """
@@ -584,6 +696,22 @@ def obtener_estado_vivo():
             item["tx_inicio"] = 0
             if item["estado"] == "EN_TX":
                 item["estado"] = "LIBRE"
+
+        ctrl = controles.get(item["clave"])
+        if ctrl and ctrl["tg"] == item["tg"] and item["tg"] > 0:
+            item["control_web"] = True
+            item["control_expira_en"] = int(ctrl.get("expira_en") or 0)
+            item["control_restante"] = (
+                max(0, int(ctrl["expira_en"]) - ahora) if int(ctrl.get("expira_en") or 0) > 0 else 0
+            )
+            if item["tg"] not in tgs_fijos:
+                item["tg_tipo"] = "CONTROL_WEB"
+        else:
+            item["control_web"] = False
+            item["control_expira_en"] = 0
+            item["control_restante"] = 0
+
+        item["es_protegido"] = bool(item["tg"] in tgs_fijos and item["tg"] > 0)
 
         if item["tipo"] == "slot":
             slots.append(item)

@@ -1,6 +1,6 @@
 # 📻 Monitor Inteligente de Repetidora DMR (BrandMeister -> Telegram + Panel Web)
 
-Sistema en Python diseñado para correr en **Raspberry Pi** que monitorea en tiempo real el tráfico de repetidoras, hotspots y Talkgroups en la red **BrandMeister**, enviando notificaciones inteligentes a **Telegram** y ofreciendo un **Panel Web en Vivo (Live View) con histórico de QSOs de 48 horas**.
+Sistema en Python diseñado para correr en **Raspberry Pi** que monitorea en tiempo real el tráfico de repetidoras, hotspots y Talkgroups en la red **BrandMeister**, enviando notificaciones inteligentes a **Telegram**, ofreciendo un **Panel Web en Vivo (Live View) con histórico de QSOs de 48 horas** y, de forma opcional, **control remoto de Talkgroups por TimeSlot (`TS1` / `TS2`)**.
 
 A diferencia de los monitores tradicionales que envían una alerta en cada cambio de PTT, este sistema combina el flujo **WebSocket en tiempo real** con consultas periódicas a la **API v2 de BrandMeister** para mantener una **máquina de estados independiente por ranura (`TS1` y `TS2`)** que distingue entre Talkgroups estáticos, dinámicos, locales (como el TG 9) y externos.
 
@@ -12,6 +12,10 @@ A diferencia de los monitores tradicionales que envían una alerta en cada cambi
 * **Verificación real de enlaces con la API v2 de BrandMeister:**
   * Consulta `/v2/device/{id}/talkgroup` y `/v2/device/{id}` al iniciar y de forma periódica (`bm_api_sync_segundos`) para mostrar en el panel web qué Talkgroups (estáticos o dinámicos) están realmente **enlazados** en cada TimeSlot, incluso sin tráfico de voz o tras reiniciar la Raspberry Pi.
   * Al cumplirse el tiempo teórico de caída de un TG dinámico (`tiempo_perdida_tg + 60s`), verifica contra la API si BrandMeister sigue manteniendo el enlace antes de emitir el aviso de desconexión, evitando falsas alertas. También detecta desconexiones hechas desde el panel/SelfCare de BrandMeister.
+* **Control remoto opcional por TimeSlot (`TS1` y `TS2` por separado):**
+  * Permite enlazar y desconectar Talkgroups de forma independiente en `TS1`, `TS2` o ambos (`control_slots`) desde el panel web protegido con contraseña de administrador (`web_admin_password`) y `bm_api_key`.
+  * Incluye **temporizador automático de desconexión por inactividad** (`control_tiempo_minutos`) que se reinicia cada vez que hay actividad en ese TG/slot para no cortar ruedas activas, protección contra borrado de los TGs declarados en `tg_estaticos`, enfriamiento anti-zapping (`control_cooldown_segundos`) y compatibilidad con desconexión por radio mediante `TG 4000`.
+  * Si no se configuran `bm_api_key` o `web_admin_password`, esta función queda deshabilitada sin generar errores y el panel funciona en modo solo lectura.
 * **Diferenciación de TGs Estáticos, Dinámicos y Locales:**
   * **TG Local (ej. `TG 9`):** Se monitorea exclusivamente en RF de tu repetidora sin suscribirse al tráfico global de internet ni emitir avisos falsos de conexión/desconexión.
   * **TG Estático:** Reporta el inicio de actividad y el fin de la charla tras un tiempo de silencio, manteniendo el estado **Enlazado** en la web sin emitir falsos avisos de desconexión.
@@ -19,9 +23,9 @@ A diferencia de los monitores tradicionales que envían una alerta en cada cambi
     1. 📡 **Pedido de conexión:** Toque corto de PTT menor a `tiempo_solicitud` (ej. `< 3s`).
     2. ✅ **Confirmación / Inicio de actividad:** Transmisión hablada (`>= 3s`) que confirma el QSO.
     3. ⏸️ **Actividad finalizada:** Silencio prolongado (`tiempo_fin_qso`) donde termina la charla pero el TG sigue enlazado.
-    4. 🔌 **Conexión finalizada:** Liberación total del TS confirmada tras cumplirse el tiempo de caída dinámica o desconexión manual (`TG 4000` / SelfCare).
+    4. 🔌 **Conexión finalizada:** Liberación total del TS confirmada tras cumplirse el tiempo de caída dinámica o desconexión manual (`TG 4000` / SelfCare / Control Web).
 * **Panel Web en Vivo + Histórico de 48 hs (`web_monitor.py`):**
-  * **Live View:** Muestra qué estación está modulando en vivo (`🔴 TX EN VIVO` con cronómetro), los TGs enlazados en reposo (`ENLAZADO`), quiénes participan en la rueda actual (*posiblemente a la escucha*), señal en escala S / dBm y tasa de pérdida (`Loss %`).
+  * **Live View:** Muestra qué estación está modulando en vivo (`🔴 TX EN VIVO` con cronómetro), los TGs enlazados en reposo (`ENLAZADO`), cuenta regresiva de auto-desconexión cuando fue enlazado por control web, quiénes participan en la rueda actual (*posiblemente a la escucha*), señal en escala S / dBm y tasa de pérdida (`Loss %`).
   * **Histórico de QSOs:** Guarda únicamente los resúmenes finales de cada rueda (sin saturar con cada cambio individual) y purga automáticamente los registros con más de 48 horas.
 * **Detección automática de demoras/fallas en BrandMeister:** Si el feed de BrandMeister supera el retraso configurado (`max_lag_segundos`), descarta los paquetes viejos, avisa por Telegram y muestra una alerta en el panel web; vuelve a notificar automáticamente cuando la red se normaliza.
 * **Vigilancia de TG externo:** Avisa si alguien llama a un TG específico desde internet cuando la repetidora no está conectada.
@@ -33,8 +37,8 @@ A diferencia de los monitores tradicionales que envían una alerta en cada cambi
 
 | Archivo | Función |
 | :--- | :--- |
-| `mi_monitor.py` | Servicio principal: conecta al WebSocket de BrandMeister, sincroniza enlaces reales vía API v2, gestiona estados, envía alertas a Telegram y actualiza SQLite. |
-| `web_monitor.py` | Servicio web independiente (Flask): sirve el dashboard **Live View** e **Histórico** y expone `/api/live` y `/api/historico`. |
+| `mi_monitor.py` | Servicio principal: conecta al WebSocket de BrandMeister, sincroniza enlaces reales vía API v2, gestiona estados y vencimientos del control web, envía alertas a Telegram y actualiza SQLite. |
+| `web_monitor.py` | Servicio web independiente (Flask): sirve el dashboard **Live View** e **Histórico**, expone `/api/live` y `/api/historico`, y gestiona la interfaz autenticada de control remoto por TimeSlot. |
 | `db.py` | Capa de acceso a la base de datos compartida **SQLite** (`monitor.db` en modo WAL para lectura/escritura simultánea). |
 | `diagnostico_bm.py` | Herramienta de consola para verificar reloj/NTP, configuración, base de datos y medir en vivo la demora (lag) de BrandMeister. |
 | `example_config.py` | Plantilla de configuración (debe copiarse como `config.py`). |
@@ -70,7 +74,7 @@ nano config.py
 #### Variables principales en `config.py`:
 * **Repetidora y Talkgroups:**
   * `repeater`: Lista con el ID numérico de tu repetidora o hotspot (ej. `[748021]`).
-  * `tg_estaticos`: Lista de TGs fijos que no deben reportar desconexión (ej. `[748021]`).
+  * `tg_estaticos`: Lista de TGs fijos que no deben reportar desconexión ni borrarse desde el control web (ej. `[748021]`).
   * `tg_locales`: Lista de TGs estrictamente locales (por defecto `[9]`). Solo se monitorean en RF de tu repetidora; nunca se suscriben por internet.
   * `talkgroups`: Lista de TGs externos a vigilar por internet (**no incluir el `9` aquí**).
   * `noisy_calls`: Lista de indicativos a ignorar (ej. balizas o pruebas).
@@ -91,6 +95,14 @@ nano config.py
   * `web_host`: IP de escucha del servidor web (`"0.0.0.0"` para acceso en red local o con Tailscale Funnel; `"127.0.0.1"` si usás Caddy/Nginx local).
   * `web_port`: Puerto del panel web (por defecto `8080`).
   * `historico_horas`: Horas de retención de los resúmenes de QSO en SQLite (por defecto `48`).
+* **Control remoto de Talkgroups desde la Web (Opcional):**
+  *(Si dejas `bm_api_key` o `web_admin_password` vacíos `""`, la función permanece deshabilitada sin generar errores).*
+  * `bm_api_key`: API Key (Bearer Token) generada en `brandmeister.network` -> Perfil -> *API Keys* con permisos sobre tu repetidora.
+  * `web_admin_password`: Contraseña de administrador para desbloquear los controles en la web.
+  * `control_slots`: Lista de TimeSlots habilitados para control independiente (ej. `[1]` para controlar solo TS1, `[2]` para solo TS2, o `[1, 2]` para ambos).
+  * `control_tiempo_minutos`: Minutos de inactividad tras los cuales se desconecta automáticamente un TG enlazado desde la web (se reinicia con cada transmisión; por defecto `15`, usa `0` para desactivar).
+  * `control_cooldown_segundos`: Tiempo mínimo en segundos entre cambios en un mismo TimeSlot (por defecto `20`).
+  * `control_tgs_rapidos`: Lista opcional de TGs favoritos para mostrar botones rápidos en el panel (ej. `[748, 722, 91]`).
 
 Guarda los cambios en `nano` con `Ctrl + O`, `Enter` y sal con `Ctrl + X`.
 

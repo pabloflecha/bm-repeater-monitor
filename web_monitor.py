@@ -1,8 +1,161 @@
-from flask import Flask, jsonify, render_template_string
+import hashlib
+import hmac
+import os
+import time
+import requests
+from flask import Flask, jsonify, render_template_string, request, session
 import config as cfg
 import db
 
 app = Flask(__name__)
+
+
+def _generar_secret_key():
+    semilla = (
+        f"{getattr(cfg, 'web_admin_password', '')}:"
+        f"{getattr(cfg, 'telegram_api_hash', '')}:"
+        f"{getattr(cfg, 'repeater', [])}"
+    )
+    if semilla.strip(":[] "):
+        return hashlib.sha256(semilla.encode("utf-8")).hexdigest()
+    return os.urandom(24).hex()
+
+
+app.secret_key = _generar_secret_key()
+
+
+def obtener_config_control():
+    bm_key = (getattr(cfg, "bm_api_key", "") or "").strip()
+    admin_pw = (getattr(cfg, "web_admin_password", "") or "").strip()
+    raw_slots = getattr(cfg, "control_slots", [1, 2])
+    if raw_slots is None:
+        raw_slots = []
+    slots_hab = sorted({int(s) for s in raw_slots if int(s) in (1, 2)})
+    reps = [int(r) for r in getattr(cfg, "repeater", []) if int(r) > 0]
+    tiempo_mins = int(getattr(cfg, "control_tiempo_minutos", 15))
+    cooldown_seg = int(getattr(cfg, "control_cooldown_segundos", 20))
+    tgs_rapidos = [int(t) for t in getattr(cfg, "control_tgs_rapidos", []) if int(t) > 0]
+
+    habilitado = bool(bm_key and admin_pw and slots_hab and reps)
+    return {
+        "habilitado": habilitado,
+        "bm_key": bm_key,
+        "admin_pw": admin_pw,
+        "slots": slots_hab,
+        "reps": reps,
+        "tiempo_minutos": max(0, tiempo_mins),
+        "cooldown_segundos": max(0, cooldown_seg),
+        "tgs_rapidos": tgs_rapidos,
+    }
+
+
+def es_admin_autenticado():
+    info = obtener_config_control()
+    if not info["habilitado"]:
+        return False
+    return bool(session.get("admin_ok") is True)
+
+
+def obtener_nombre_tg_bm(tg):
+    try:
+        r = requests.get(f"https://api.brandmeister.network/v2/talkgroup/{int(tg)}", timeout=4)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict):
+                return (data.get("Name") or data.get("name") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def obtener_nombre_rep_bm(rep_id):
+    try:
+        r = requests.get(f"https://api.brandmeister.network/v2/device/{int(rep_id)}", timeout=4)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict):
+                callsign = (data.get("callsign") or "").strip()
+                if callsign:
+                    db.actualizar_nombre_repetidora(rep_id, callsign)
+                    return callsign
+    except Exception:
+        pass
+    return f"ID {rep_id}"
+
+
+def consultar_enlaces_bm_rep(rep_id):
+    tgs_locales = set(getattr(cfg, "tg_locales", [9]))
+    try:
+        r = requests.get(f"https://api.brandmeister.network/v2/device/{int(rep_id)}/talkgroup", timeout=6)
+        if r.status_code != 200:
+            return False, {}
+        lista = r.json()
+        if not isinstance(lista, list):
+            return False, {}
+    except Exception:
+        return False, {}
+
+    enlaces = {}
+    for item in lista:
+        if not isinstance(item, dict):
+            continue
+        try:
+            tg = int(item.get("talkgroup") or 0)
+            slot = int(item.get("slot") or 0)
+        except (TypeError, ValueError):
+            continue
+        if tg <= 0 or tg in tgs_locales:
+            continue
+        enlaces.setdefault(slot, [])
+        if tg not in enlaces[slot]:
+            enlaces[slot].append(tg)
+    return True, enlaces
+
+
+def desvincular_tg_bm_api(bm_key, rep_id, slot, tg, hacer_drop=True):
+    tgs_fijos = set(getattr(cfg, "tg_estaticos", []))
+    rep_id = int(rep_id)
+    slot = int(slot)
+    tg = int(tg)
+
+    if tg in tgs_fijos:
+        return False, f"El TG {tg} está protegido en tg_estaticos."
+
+    headers = {
+        "Authorization": f"Bearer {bm_key}",
+        "Accept": "application/json",
+    }
+    try:
+        url_del = f"https://api.brandmeister.network/v2/device/{rep_id}/talkgroup/{slot}/{tg}"
+        r = requests.delete(url_del, headers=headers, timeout=8)
+        if r.status_code not in (200, 201, 204, 404):
+            return False, f"BrandMeister rechazó la desconexión (HTTP {r.status_code})."
+    except Exception as e:
+        return False, f"Error de conexión con BrandMeister: {e}"
+
+    if hacer_drop:
+        try:
+            url_drop = f"https://api.brandmeister.network/v2/device/{rep_id}/action/dropDynamicGroups/{slot}"
+            requests.get(url_drop, headers=headers, timeout=8)
+        except Exception:
+            pass
+
+    return True, ""
+
+
+def enviar_telegram_aviso(mensaje):
+    if not getattr(cfg, "telegram", False):
+        return
+    token = (getattr(cfg, "telegram_api_hash", "") or "").strip()
+    chat_id = (getattr(cfg, "telegram_api_id", "") or "").strip()
+    if not token or not chat_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        requests.post(url, json={"chat_id": chat_id, "text": mensaje}, timeout=8)
+    except Exception:
+        pass
+
 
 HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="es">
@@ -120,6 +273,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     .b-local { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
     .b-estatico { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
     .b-dinamico { background: rgba(245, 158, 11, 0.18); color: #fde68a; }
+    .b-ctrl { background: rgba(34, 197, 94, 0.18); color: #bbf7d0; border: 1px solid rgba(34, 197, 94, 0.35); }
     .b-externo { background: rgba(56, 189, 248, 0.18); color: #bae6fd; }
 
     @keyframes pulse {
@@ -157,6 +311,18 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       padding: 8px 12px;
       margin: 8px 0;
     }
+    .ctrl-countdown {
+      font-size: 0.82rem;
+      color: #bbf7d0;
+      background: rgba(34, 197, 94, 0.1);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      border-radius: 8px;
+      padding: 7px 11px;
+      margin: 8px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
 
     .rueda-box {
       background: rgba(15, 23, 42, 0.55);
@@ -184,6 +350,110 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       border-top: 1px solid rgba(51, 65, 85, 0.7);
       font-size: 0.8rem; color: var(--muted);
     }
+
+    /* Panel de Control Remoto */
+    .ctrl-panel {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-top: 18px;
+    }
+    .ctrl-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .ctrl-title { font-weight: 700; font-size: 1rem; color: #f8fafc; }
+    .ctrl-sub { font-size: 0.82rem; color: var(--muted); }
+    .ctrl-auth-form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .ctrl-input {
+      background: #0f172a;
+      border: 1px solid var(--card-border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+    }
+    .ctrl-input:focus { outline: none; border-color: var(--accent); }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.86rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: opacity 0.15s, transform 0.05s;
+    }
+    .btn:hover { opacity: 0.9; }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #0f172a; }
+    .btn-green { background: var(--green); color: #052e16; }
+    .btn-danger { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.5); }
+    .btn-ghost { background: rgba(148, 163, 184, 0.14); color: var(--text); border: 1px solid var(--card-border); }
+    .btn-chip {
+      background: #0f172a;
+      color: #7dd3fc;
+      border: 1px solid #334155;
+      padding: 5px 10px;
+      font-size: 0.8rem;
+      border-radius: 6px;
+    }
+    .ctrl-slots-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .ctrl-slot-box {
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .ctrl-slot-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+    .ctrl-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .ctrl-tg-input {
+      width: 135px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+    }
+    .ctrl-quick {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 9px;
+      align-items: center;
+    }
+    .ctrl-msg {
+      margin-top: 10px;
+      font-size: 0.85rem;
+      padding: 8px 12px;
+      border-radius: 8px;
+      display: none;
+    }
+    .ctrl-msg.ok { display: block; background: rgba(34, 197, 94, 0.15); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .ctrl-msg.err { display: block; background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
 
     .filter-input {
       background: var(--card); border: 1px solid var(--card-border); color: var(--text);
@@ -229,6 +499,20 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       <div class="card"><div class="tg-empty">Cargando estado en vivo...</div></div>
     </div>
 
+    <div id="ctrl-wrapper" style="display:none;">
+      <div class="ctrl-panel">
+        <div class="ctrl-top">
+          <div>
+            <div class="ctrl-title">🎛️ Control de Talkgroups por TimeSlot</div>
+            <div id="ctrl-subtitle" class="ctrl-sub">Enlace temporal independiente por ranura con desconexión automática por inactividad</div>
+          </div>
+          <div id="ctrl-auth-area"></div>
+        </div>
+        <div id="ctrl-msg" class="ctrl-msg"></div>
+        <div id="ctrl-body"></div>
+      </div>
+    </div>
+
     <div id="ext-section" style="display:none;">
       <div class="section-title">
         <span>🌐 TGs Externos Activos (Internet)</span>
@@ -263,6 +547,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
   <script>
     let historicoCache = [];
     let serverOffset = 0;
+    let ultimoLiveData = null;
+    let controlRenderHash = "";
 
     function esc(str) {
       return String(str || "")
@@ -313,6 +599,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       if (tgTipo === "LOCAL") return '<span class="badge b-local">TG Local</span>';
       if (tgTipo === "ESTATICO") return '<span class="badge b-estatico">Estático</span>';
       if (tgTipo === "DINAMICO") return '<span class="badge b-dinamico">Dinámico</span>';
+      if (tgTipo === "CONTROL_WEB") return '<span class="badge b-ctrl">Control Web</span>';
       if (tgTipo === "EXTERNO") return '<span class="badge b-externo">Internet</span>';
       return "";
     }
@@ -364,6 +651,17 @@ HTML_DASHBOARD = """<!DOCTYPE html>
           ? `📢 TG ${esc(item.tg)}${item.tg_nombre ? " — " + esc(item.tg_nombre) : ""}`
           : "";
 
+        let ctrlTimerHtml = "";
+        if (item.control_web && item.control_expira_en > 0) {
+          const rest = Math.max(0, item.control_expira_en - ahora);
+          ctrlTimerHtml = `
+            <div class="ctrl-countdown">
+              <span>⏱️ Auto-desconexión por inactividad</span>
+              <strong class="mono">${fmtSegundos(rest)}</strong>
+            </div>
+          `;
+        }
+
         const participantes = item.participantes || [];
         let ruedaHtml = "";
         if (participantes.length > 0) {
@@ -381,7 +679,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
               <div class="rueda-list">${chips}</div>
             </div>
           `;
-        } else if (item.estado === "ENLAZADO" && !item.tx_activo) {
+        } else if (item.estado === "ENLAZADO" && !item.tx_activo && !ctrlTimerHtml) {
           ruedaHtml = `
             <div class="linked-idle">
               🔗 Conectado en BrandMeister · En espera de actividad
@@ -391,6 +689,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
         bodyHtml = `
           <div class="tg-info">${tgLabel}</div>
+          ${ctrlTimerHtml}
           ${ruedaHtml}
           <div class="card-foot">
             <span>${item.ultimo_rf ? "📶 " + esc(item.ultimo_rf) : "Sin telemetría RF"}</span>
@@ -412,6 +711,178 @@ HTML_DASHBOARD = """<!DOCTYPE html>
           ${bodyHtml}
         </div>
       `;
+    }
+
+    function mostrarMensajeControl(texto, ok) {
+      const box = document.getElementById("ctrl-msg");
+      box.textContent = texto;
+      box.className = "ctrl-msg " + (ok ? "ok" : "err");
+    }
+
+    function limpiarMensajeControl() {
+      const box = document.getElementById("ctrl-msg");
+      box.className = "ctrl-msg";
+      box.textContent = "";
+    }
+
+    async function iniciarSesionAdmin(ev) {
+      ev.preventDefault();
+      const pwInput = document.getElementById("admin-pw-input");
+      const password = pwInput ? pwInput.value : "";
+      if (!password) return;
+      try {
+        const r = await fetch("/api/control/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password })
+        });
+        const res = await r.json();
+        if (res.ok) {
+          limpiarMensajeControl();
+          controlRenderHash = "";
+          await actualizarVivo();
+        } else {
+          mostrarMensajeControl(res.error || "Contraseña incorrecta", false);
+        }
+      } catch (e) {
+        mostrarMensajeControl("Error de red al autenticar", false);
+      }
+    }
+
+    async function cerrarSesionAdmin() {
+      try {
+        await fetch("/api/control/logout", { method: "POST" });
+        limpiarMensajeControl();
+        controlRenderHash = "";
+        await actualizarVivo();
+      } catch (e) {}
+    }
+
+    function setTgRapido(repId, slot, tg) {
+      const inp = document.getElementById(`tg-inp-${repId}-${slot}`);
+      if (inp) inp.value = tg;
+      conectarTgSlot(repId, slot);
+    }
+
+    async function conectarTgSlot(repId, slot) {
+      const inp = document.getElementById(`tg-inp-${repId}-${slot}`);
+      const tg = parseInt(inp ? inp.value : "0", 10);
+      if (!tg || tg <= 0) {
+        mostrarMensajeControl("Ingresá un número de TG válido.", false);
+        return;
+      }
+      mostrarMensajeControl(`Conectando TG ${tg} en TS${slot}...`, true);
+      try {
+        const r = await fetch("/api/control/conectar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rep_id: repId, slot: slot, tg: tg })
+        });
+        const res = await r.json();
+        mostrarMensajeControl(res.mensaje || res.error || "Listo", Boolean(res.ok));
+        if (res.ok) {
+          controlRenderHash = "";
+          await actualizarVivo();
+        }
+      } catch (e) {
+        mostrarMensajeControl("Error de red al conectar TG.", false);
+      }
+    }
+
+    async function desconectarTgSlot(repId, slot) {
+      mostrarMensajeControl(`Desconectando TS${slot}...`, true);
+      try {
+        const r = await fetch("/api/control/desconectar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rep_id: repId, slot: slot })
+        });
+        const res = await r.json();
+        mostrarMensajeControl(res.mensaje || res.error || "Listo", Boolean(res.ok));
+        if (res.ok) {
+          controlRenderHash = "";
+          await actualizarVivo();
+        }
+      } catch (e) {
+        mostrarMensajeControl("Error de red al desconectar slot.", false);
+      }
+    }
+
+    function renderPanelControl(data) {
+      const wrapper = document.getElementById("ctrl-wrapper");
+      const ctrl = data.control;
+      if (!ctrl || !ctrl.habilitado) {
+        wrapper.style.display = "none";
+        return;
+      }
+      wrapper.style.display = "block";
+
+      const sub = document.getElementById("ctrl-subtitle");
+      const tiempoTxt = ctrl.tiempo_minutos > 0
+        ? `Desconexión automática tras ${ctrl.tiempo_minutos} min de inactividad`
+        : "Sin desconexión automática por tiempo";
+      sub.textContent = `${tiempoTxt} · Ranuras habilitadas: ${ctrl.slots_permitidos.map(s => "TS" + s).join(" y ")}`;
+
+      const slotsSummary = (data.slots || []).map(s => `${s.rep_id}:${s.slot}:${s.tg}:${s.estado}:${s.es_protegido}:${s.control_web}`).join("|");
+      const nuevoHash = `${ctrl.autenticado}|${ctrl.slots_permitidos.join(",")}|${ctrl.tgs_rapidos.join(",")}|${slotsSummary}`;
+      if (nuevoHash === controlRenderHash) {
+        return;
+      }
+      controlRenderHash = nuevoHash;
+
+      const authArea = document.getElementById("ctrl-auth-area");
+      const bodyArea = document.getElementById("ctrl-body");
+
+      if (!ctrl.autenticado) {
+        authArea.innerHTML = `
+          <form class="ctrl-auth-form" onsubmit="iniciarSesionAdmin(event)">
+            <input id="admin-pw-input" class="ctrl-input" type="password" placeholder="Clave de control..." autocomplete="current-password" />
+            <button type="submit" class="btn btn-primary">🔓 Desbloquear</button>
+          </form>
+        `;
+        bodyArea.innerHTML = "";
+        return;
+      }
+
+      authArea.innerHTML = `
+        <button type="button" class="btn btn-ghost" onclick="cerrarSesionAdmin()">🔒 Bloquear control</button>
+      `;
+
+      const slotsFiltrados = (data.slots || []).filter(s => ctrl.slots_permitidos.includes(s.slot));
+      if (slotsFiltrados.length === 0) {
+        bodyArea.innerHTML = `<div class="tg-empty">No hay ranuras disponibles para controlar.</div>`;
+        return;
+      }
+
+      const cardsHtml = slotsFiltrados.map(s => {
+        const estadoActual = s.tg > 0
+          ? `TG ${esc(s.tg)}${s.es_protegido ? " (Estático protegido)" : (s.control_web ? " (Control Web)" : "")}`
+          : "Libre";
+        const puedeDesconectar = s.tg > 0 && !s.es_protegido;
+        const quickHtml = (ctrl.tgs_rapidos && ctrl.tgs_rapidos.length > 0)
+          ? `<div class="ctrl-quick">
+               <span style="font-size:0.78rem;color:var(--muted);">Rápidos:</span>
+               ${ctrl.tgs_rapidos.map(t => `<button type="button" class="btn btn-chip" onclick="setTgRapido(${s.rep_id}, ${s.slot}, ${t})">TG ${t}</button>`).join("")}
+             </div>`
+          : "";
+
+        return `
+          <div class="ctrl-slot-box">
+            <div class="ctrl-slot-head">
+              <span>🗼 ${esc(s.rep_nombre)} · <strong>${esc(s.slot_txt)}</strong></span>
+              <span style="font-size:0.8rem;color:var(--muted);">${estadoActual}</span>
+            </div>
+            <div class="ctrl-row">
+              <input id="tg-inp-${s.rep_id}-${s.slot}" class="ctrl-input ctrl-tg-input" type="number" min="1" max="99999999" placeholder="N° TG (ej. 748)" />
+              <button type="button" class="btn btn-green" onclick="conectarTgSlot(${s.rep_id}, ${s.slot})">🔗 Conectar</button>
+              <button type="button" class="btn btn-danger" ${puedeDesconectar ? "" : "disabled"} onclick="desconectarTgSlot(${s.rep_id}, ${s.slot})">🔌 Desconectar</button>
+            </div>
+            ${quickHtml}
+          </div>
+        `;
+      }).join("");
+
+      bodyArea.innerHTML = `<div class="ctrl-slots-grid">${cardsHtml}</div>`;
     }
 
     function actualizarBannerBm(bm, ahora) {
@@ -445,10 +916,12 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         const r = await fetch("/api/live", { cache: "no-store" });
         if (!r.ok) throw new Error("HTTP " + r.status);
         const data = await r.json();
+        ultimoLiveData = data;
         const ahora = data.ahora || Math.floor(Date.now() / 1000);
         serverOffset = ahora - Math.floor(Date.now() / 1000);
 
         actualizarBannerBm(data.bm_status, ahora);
+        renderPanelControl(data);
 
         const slotsEl = document.getElementById("live-slots");
         if (data.slots && data.slots.length > 0) {
@@ -550,13 +1023,214 @@ def index():
 
 @app.route("/api/live")
 def api_live():
-    return jsonify(db.obtener_estado_vivo())
+    datos = db.obtener_estado_vivo()
+    ctrl = obtener_config_control()
+    datos["control"] = {
+        "habilitado": ctrl["habilitado"],
+        "autenticado": es_admin_autenticado(),
+        "slots_permitidos": ctrl["slots"],
+        "tiempo_minutos": ctrl["tiempo_minutos"],
+        "cooldown_segundos": ctrl["cooldown_segundos"],
+        "tgs_rapidos": ctrl["tgs_rapidos"],
+    }
+    return jsonify(datos)
 
 
 @app.route("/api/historico")
 def api_historico():
     horas = int(getattr(cfg, "historico_horas", 48))
     return jsonify(db.obtener_historico(horas=horas, limite=200))
+
+
+@app.route("/api/control/login", methods=["POST"])
+def api_control_login():
+    ctrl = obtener_config_control()
+    if not ctrl["habilitado"]:
+        return jsonify({"ok": False, "error": "Control remoto no configurado en config.py."}), 400
+
+    body = request.get_json(silent=True) or {}
+    pw = str(body.get("password") or "")
+    if hmac.compare_digest(pw, ctrl["admin_pw"]):
+        session["admin_ok"] = True
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": "Contraseña de administrador incorrecta."}), 401
+
+
+@app.route("/api/control/logout", methods=["POST"])
+def api_control_logout():
+    session.pop("admin_ok", None)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/control/conectar", methods=["POST"])
+def api_control_conectar():
+    ctrl = obtener_config_control()
+    if not ctrl["habilitado"]:
+        return jsonify({"ok": False, "error": "Control remoto no configurado en config.py."}), 400
+    if not es_admin_autenticado():
+        return jsonify({"ok": False, "error": "Sesión no autorizada. Desbloqueá el control primero."}), 401
+
+    body = request.get_json(silent=True) or {}
+    try:
+        rep_id = int(body.get("rep_id") or ctrl["reps"][0])
+        slot = int(body.get("slot") or 0)
+        tg = int(body.get("tg") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Parámetros inválidos."}), 400
+
+    if rep_id not in ctrl["reps"]:
+        return jsonify({"ok": False, "error": f"Repetidora {rep_id} no permitida."}), 400
+    if slot not in ctrl["slots"]:
+        return jsonify({"ok": False, "error": f"El TS{slot} no está habilitado para control remoto."}), 400
+
+    tgs_locales = set(getattr(cfg, "tg_locales", [9]))
+    tgs_fijos = set(getattr(cfg, "tg_estaticos", []))
+    if tg <= 0 or tg == 4000 or tg in tgs_locales:
+        return jsonify({"ok": False, "error": f"El TG {tg} no puede enlazarse por red (local o reservado)."}), 400
+
+    ahora = int(time.time())
+    clave = f"rep_{rep_id}_ts{slot}"
+    previo = db.obtener_control_enlace(clave)
+    if previo and ctrl["cooldown_segundos"] > 0:
+        transcurrido = ahora - int(previo.get("ultimo_cambio_en") or 0)
+        if transcurrido < ctrl["cooldown_segundos"]:
+            falta = ctrl["cooldown_segundos"] - transcurrido
+            return jsonify({"ok": False, "error": f"Esperá {falta}s antes de realizar otro cambio en TS{slot}."}), 429
+
+    # Si había otro TG enlazado por control web en este slot, quitarlo primero para no apilarlos
+    if previo and int(previo["tg"]) != tg and int(previo["tg"]) not in tgs_fijos:
+        desvincular_tg_bm_api(ctrl["bm_key"], rep_id, slot, int(previo["tg"]), hacer_drop=False)
+
+    # Si el TG pedido ya está en tg_estaticos, no hace falta re-agregarlo en BM; solo aseguramos enlace
+    if tg not in tgs_fijos:
+        headers = {
+            "Authorization": f"Bearer {ctrl['bm_key']}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        try:
+            url_post = f"https://api.brandmeister.network/v2/device/{rep_id}/talkgroup"
+            r = requests.post(url_post, headers=headers, json={"slot": slot, "group": tg}, timeout=8)
+            if r.status_code not in (200, 201, 204):
+                return jsonify({
+                    "ok": False,
+                    "error": f"BrandMeister rechazó el enlace (HTTP {r.status_code}). Verificá tu bm_api_key."
+                }), 502
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"Error conectando con BrandMeister: {e}"}), 502
+
+    tg_nombre = obtener_nombre_tg_bm(tg)
+    rep_nombre = obtener_nombre_rep_bm(rep_id)
+    slot_txt = f"TS{slot}"
+
+    if tg not in tgs_fijos:
+        db.registrar_control_enlace(rep_id, slot, tg, tg_nombre, ctrl["tiempo_minutos"])
+
+    db.sincronizar_slot_enlazado(
+        clave=clave,
+        rep_id=rep_id,
+        rep_nombre=rep_nombre,
+        slot=slot,
+        slot_txt=slot_txt,
+        tg=tg,
+        tg_nombre=tg_nombre,
+        tg_tipo="ESTATICO" if tg in tgs_fijos else "DINAMICO",
+        mantener_rueda=False,
+    )
+
+    tg_label = f"{tg} - {tg_nombre}" if tg_nombre else str(tg)
+    tiempo_msg = f" (auto-desconexión en {ctrl['tiempo_minutos']} min)" if (ctrl["tiempo_minutos"] > 0 and tg not in tgs_fijos) else ""
+    enviar_telegram_aviso(
+        f"🎛️ Enlace remoto desde Panel Web\n"
+        f"🗼 Repetidora: {rep_nombre} | 🔀 {slot_txt}\n"
+        f"📢 TG conectado: {tg_label}\n"
+        f"⏱️ Tiempo de inactividad: {ctrl['tiempo_minutos']} min"
+    )
+
+    return jsonify({"ok": True, "mensaje": f"✅ TG {tg_label} conectado en {slot_txt}{tiempo_msg}."})
+
+
+@app.route("/api/control/desconectar", methods=["POST"])
+def api_control_desconectar():
+    ctrl = obtener_config_control()
+    if not ctrl["habilitado"]:
+        return jsonify({"ok": False, "error": "Control remoto no configurado en config.py."}), 400
+    if not es_admin_autenticado():
+        return jsonify({"ok": False, "error": "Sesión no autorizada. Desbloqueá el control primero."}), 401
+
+    body = request.get_json(silent=True) or {}
+    try:
+        rep_id = int(body.get("rep_id") or ctrl["reps"][0])
+        slot = int(body.get("slot") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Parámetros inválidos."}), 400
+
+    if rep_id not in ctrl["reps"] or slot not in ctrl["slots"]:
+        return jsonify({"ok": False, "error": "Repetidora o TimeSlot no permitido."}), 400
+
+    tgs_fijos = set(getattr(cfg, "tg_estaticos", []))
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+    clave = f"rep_{rep_id}_ts{slot}"
+    slot_txt = f"TS{slot}"
+
+    previo = db.obtener_control_enlace(clave)
+    tg_objetivo = int(previo["tg"]) if previo else 0
+
+    if tg_objetivo <= 0:
+        ok_api, enlaces = consultar_enlaces_bm_rep(rep_id)
+        if ok_api:
+            for cand in enlaces.get(slot, []):
+                if cand not in tgs_fijos:
+                    tg_objetivo = int(cand)
+                    break
+            if tg_objetivo <= 0 and enlaces.get(slot):
+                tg_objetivo = int(enlaces[slot][0])
+
+    if tg_objetivo <= 0:
+        db.eliminar_control_enlace(clave)
+        db.marcar_slot_libre(clave, rep_id=rep_id, slot=slot, slot_txt=slot_txt)
+        return jsonify({"ok": True, "mensaje": f"ℹ️ {slot_txt} ya se encontraba libre."})
+
+    if tg_objetivo in tgs_fijos:
+        return jsonify({
+            "ok": False,
+            "error": f"🛡️ El TG {tg_objetivo} está protegido en tg_estaticos y no puede desconectarse."
+        }), 403
+
+    ok_del, err_msg = desvincular_tg_bm_api(ctrl["bm_key"], rep_id, slot, tg_objetivo, hacer_drop=True)
+    if not ok_del:
+        return jsonify({"ok": False, "error": err_msg}), 502
+
+    db.eliminar_control_enlace(clave)
+    rep_nombre = obtener_nombre_rep_bm(rep_id)
+
+    # Revisar si queda algún TG estático protegido en ese slot
+    ok_api, enlaces_rest = consultar_enlaces_bm_rep(rep_id)
+    restantes = enlaces_rest.get(slot, []) if ok_api else []
+    tg_rem = next((int(x) for x in restantes if int(x) != tg_objetivo), 0)
+
+    if tg_rem > 0:
+        db.sincronizar_slot_enlazado(
+            clave=clave,
+            rep_id=rep_id,
+            rep_nombre=rep_nombre,
+            slot=slot,
+            slot_txt=slot_txt,
+            tg=tg_rem,
+            tg_nombre=obtener_nombre_tg_bm(tg_rem),
+            tg_tipo="ESTATICO" if tg_rem in tgs_fijos else "DINAMICO",
+            mantener_rueda=False,
+        )
+    else:
+        db.marcar_slot_libre(clave, rep_id=rep_id, rep_nombre=rep_nombre, slot=slot, slot_txt=slot_txt)
+
+    enviar_telegram_aviso(
+        f"🔌 Desconexión manual desde Panel Web\n"
+        f"🗼 Repetidora: {rep_nombre} | 🔀 {slot_txt}\n"
+        f"📢 TG liberado: {tg_objetivo}"
+    )
+
+    return jsonify({"ok": True, "mensaje": f"🔌 TG {tg_objetivo} desconectado de {slot_txt}."})
 
 
 if __name__ == "__main__":

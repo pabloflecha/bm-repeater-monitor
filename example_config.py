@@ -12,7 +12,8 @@ repeater = []
 # IMPORTANTE: No incluyas aquí TGs locales como el 9.
 talkgroups = []
 
-# Lista de TGs fijos/estáticos configurados en tu repetidora (no generan aviso de desconexión)
+# Lista de TGs fijos/estáticos configurados en tu repetidora (no generan aviso de desconexión
+# y quedan protegidos contra borrado desde el control web)
 tg_estaticos = []
 
 # Lista de TGs estrictamente locales (por defecto [9]).
@@ -45,6 +46,7 @@ max_lag_segundos = 60
 # Intervalo en segundos para consultar la API v2 de BrandMeister (/v2/device/{id}/talkgroup)
 # y confirmar los TGs enlazados en cada TimeSlot del panel web (0 para desactivar).
 bm_api_sync_segundos = 60
+
 
 # --- TELEMETRÍA RF Y LOGS ---
 
@@ -79,4 +81,28 @@ web_port = 8080
 
 # Horas de retención de los resúmenes de QSO en el histórico web
 historico_horas = 48
+
+
+# --- CONTROL REMOTO DE TALKGROUPS DESDE LA WEB (OPCIONAL) ---
+# Si dejas bm_api_key o web_admin_password vacíos (""), esta función permanece
+# deshabilitada sin generar errores y el panel funciona en modo solo lectura.
+
+# API Key (Bearer Token) generada en brandmeister.network -> Perfil -> API Keys
+bm_api_key = ""
+
+# Contraseña de administrador para habilitar los botones de conectar/desconectar en la web
+web_admin_password = ""
+
+# TimeSlots habilitados para control remoto por separado (ej: [1] para solo TS1, o [1, 2] para ambos)
+control_slots = [1, 2]
+
+# Minutos de inactividad tras los cuales se desconecta automáticamente un TG enlazado desde la web
+# (se reinicia cada vez que hay actividad; usa 0 para no desconectar por tiempo)
+control_tiempo_minutos = 15
+
+# Segundos mínimos de espera entre cambios en un mismo TimeSlot para evitar zapping en BrandMeister
+control_cooldown_segundos = 20
+
+# Lista opcional de TGs favoritos para botones rápidos en el panel de control (ej: [748, 722, 91])
+control_tgs_rapidos = []
 
