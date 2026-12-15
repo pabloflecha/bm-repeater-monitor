@@ -1079,13 +1079,22 @@ def on_mqtt(data):
     tgs_fijos = getattr(cfg, "tg_estaticos", [])
     tgs_locales = getattr(cfg, "tg_locales", [9])
 
-    # Deduplicación temprana de Session-Stop (por SessionID y por firma física inicio/fin)
-    # para que cuando BrandMeister re-emita el cierre al descolgar un TG dinámico por timeout
-    # no dispare una falsa alarma de demora ni se procese dos veces.
+    # Deduplicación persistente (RAM + SQLite) para evitar que los paquetes en caché
+    # que BrandMeister reenvía al reconectar/reiniciar o al descolgar un TG dinámico
+    # revivan QSOs pasados como actividad nueva.
     huella_session = sesion_id if sesion_id else None
-    huella_firma = ("stop", rep_id, slot, tg, indicativo, inicio, fin)
-    if evento == "Session-Stop":
-        if (huella_session and huella_session in paquetes_vistos) or (huella_firma in paquetes_vistos):
+    huella_firma = f"stop:{rep_id}:{slot}:{tg}:{indicativo}:{inicio}:{fin}"
+    huella_start = f"start:{sesion_id}" if sesion_id else f"start:{rep_id}:{slot}:{tg}:{indicativo}:{inicio}"
+
+    if evento == "Session-Start":
+        if huella_start in paquetes_vistos or db.paquete_ya_procesado([huella_start]):
+            return
+    elif evento == "Session-Stop":
+        if (
+            (huella_session and huella_session in paquetes_vistos)
+            or (huella_firma in paquetes_vistos)
+            or db.paquete_ya_procesado([huella_session, huella_firma])
+        ):
             return
 
     if evento == "Session-Start" and rep_id in cfg.repeater and tg > 0 and tg != 4000:
@@ -1109,6 +1118,14 @@ def on_mqtt(data):
     if marca_tiempo > 0:
         lag_bruto = ahora - marca_tiempo
         lag = ajustar_lag_reloj_master(lag_bruto, evento, rep_id, ahora)
+
+        # Durante los primeros 10s tras conectar, BrandMeister envía el historial reciente en caché:
+        # descartar cualquier paquete viejo (> 15s) aunque max_lag_segundos sea alto.
+        if (ahora - conectado_en) < 10 and lag > 15:
+            if getattr(cfg, "verbose", False):
+                print(f"ℹ️ Paquete en caché al iniciar descartado (Lag +{lag}s): TG {tg} ({indicativo})", flush=True)
+            return
+
         if lag > max_lag and es_teardown_propio:
             # No disparar falsa falla de BM ni descartar la transmisión de nuestra propia repetidora
             if getattr(cfg, "verbose", False):
@@ -1128,6 +1145,7 @@ def on_mqtt(data):
 
     # 0. Evento en tiempo real (PTT apretado) -> solo para el Live View web
     if evento == "Session-Start":
+        paquetes_vistos.append(huella_start)
         if tg <= 0 or tg == 4000:
             return
 
@@ -1233,6 +1251,7 @@ def on_mqtt(data):
     if huella_session:
         paquetes_vistos.append(huella_session)
     paquetes_vistos.append(huella_firma)
+    db.registrar_paquetes_procesados([huella_session, huella_firma, huella_start])
 
     duracion = max(0, fin - inicio)
     ts_ref_hora = ahora if (inicio <= 0 or abs(ahora - inicio) > 90) else inicio
@@ -1706,7 +1725,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _manejar_senal_salida)
     print("🚀 Iniciando monitor inteligente de estado de repetidora...", flush=True)
     db.inicializar_db()
-    db.inicializar_slots_repetidora(cfg.repeater)
+    db.limpiar_estado_vivo_al_iniciar(cfg.repeater)
     db.purgar_historico(int(getattr(cfg, "historico_horas", 48)))
     db.actualizar_estado_bm(
         en_falla=False,

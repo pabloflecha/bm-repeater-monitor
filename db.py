@@ -98,6 +98,14 @@ def inicializar_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paquetes_procesados (
+                huella TEXT PRIMARY KEY,
+                procesado_en INTEGER NOT NULL
+            )
+            """
+        )
 
 
 def registrar_control_enlace(rep_id, slot, tg, tg_nombre="", duracion_minutos=15):
@@ -249,6 +257,79 @@ def obtener_estado_bm():
         return defecto
     except Exception:
         return defecto
+
+
+def paquete_ya_procesado(huellas):
+    validas = [str(h) for h in (huellas or []) if h]
+    if not validas:
+        return False
+    try:
+        placeholders = ",".join("?" for _ in validas)
+        with _conectar() as conn:
+            fila = conn.execute(
+                f"SELECT 1 FROM paquetes_procesados WHERE huella IN ({placeholders}) LIMIT 1",
+                validas,
+            ).fetchone()
+        return fila is not None
+    except Exception:
+        return False
+
+
+def registrar_paquetes_procesados(huellas):
+    validas = [str(h) for h in (huellas or []) if h]
+    if not validas:
+        return
+    ahora = int(time.time())
+    try:
+        with _conectar() as conn:
+            for h in validas:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO paquetes_procesados (huella, procesado_en)
+                    VALUES (?, ?)
+                    """,
+                    (h, ahora),
+                )
+            conn.execute(
+                """
+                DELETE FROM paquetes_procesados
+                WHERE huella NOT IN (
+                    SELECT huella FROM paquetes_procesados
+                    ORDER BY procesado_en DESC
+                    LIMIT 600
+                )
+                """
+            )
+    except Exception:
+        pass
+
+
+def limpiar_estado_vivo_al_iniciar(repeater_ids):
+    ahora = int(time.time())
+    with _conectar() as conn:
+        conn.execute("DELETE FROM estado_vivo WHERE tipo = 'tg_externo'")
+        conn.execute(
+            """
+            UPDATE estado_vivo
+            SET tg = 0,
+                tg_nombre = '',
+                tg_tipo = '',
+                estado = 'LIBRE',
+                tx_activo = 0,
+                tx_indicativo = '',
+                tx_nombre = '',
+                tx_origen = '',
+                tx_inicio = 0,
+                participantes_json = '[]',
+                cambios = 0,
+                ultimo_rf = '',
+                ultima_actividad = 0,
+                actualizado_en = ?
+            WHERE tipo = 'slot'
+            """,
+            (ahora,),
+        )
+    inicializar_slots_repetidora(repeater_ids)
 
 
 def inicializar_slots_repetidora(repeater_ids):
