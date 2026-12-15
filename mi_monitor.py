@@ -398,23 +398,9 @@ def sincronizar_enlaces_bm(forzar=False):
                     desuscribir_tg_dinamico_si_libre(int(ctrl_web["tg"]))
                     ctrl_web = None
 
-            # Si tenemos un TG dinámico en seguimiento y ya pasaron >= 30s desde el último PTT RF,
-            # verificar si BM lo soltó antes de tiempo
-            if (
-                info_activa
-                and info_activa["tg"] not in tgs_fijos
-                and info_activa["tg"] not in tgs_locales
-                and (ahora - info_activa["ultima_actividad_rf"]) >= 30
-            ):
-                if info_activa["tg"] not in lista_tgs_slot:
-                    liberado = estado_ts.pop(clave)
-                    liberado["clave"] = clave
-                    procesar_liberacion_dinamica(
-                        liberado,
-                        enlaces_actuales_rep=enlaces_por_slot,
-                        motivo_extra="Desconexión confirmada por API BrandMeister",
-                    )
-                    continue
+            # Nota: GET /v2/device/{id}/talkgroup solo lista TGs estáticos (y los creados vía POST
+            # por Control Web), NO los dinámicos activados por RF. Si hay un dinámico activo en estado_ts,
+            # respetamos su temporizador propio (tiempo_perdida_tg) y no lo pisamos como libre.
 
             if tg_bm > 0:
                 tg_tipo = clasificar_tg(tg_bm, tgs_fijos, tgs_locales)
@@ -453,12 +439,10 @@ def sincronizar_enlaces_bm(forzar=False):
                 except Exception as e:
                     print(f"[Error DB sync enlace BM] {e}", flush=True)
             else:
-                if info_activa and info_activa["estado"] in ("CONFIRMADO", "SOLICITADO"):
+                # Si hay un TG dinámico en seguimiento por RF (SOLICITADO, CONFIRMADO o QSO_FINALIZADO),
+                # no marcar el slot libre hasta que venza tiempo_perdida_tg o envíen TG 4000.
+                if info_activa and info_activa["estado"] in ("CONFIRMADO", "SOLICITADO", "QSO_FINALIZADO"):
                     continue
-                if info_activa and info_activa["estado"] == "QSO_FINALIZADO":
-                    cerrado = estado_ts.pop(clave, None)
-                    if cerrado:
-                        desuscribir_tg_dinamico_si_libre(cerrado["tg"])
                 try:
                     db.marcar_slot_libre(
                         clave,
@@ -680,6 +664,7 @@ def desuscribir_tg_dinamico_si_libre(tg):
         except Exception as e:
             print(f"[Error desuscribiendo TG {tg}] {e}", flush=True)
 
+
 def vigilar_timeouts():
     print("⏱️ Vigilante de estados (Estáticos + Dinámicos + Locales + API BM) iniciado.", flush=True)
     ciclos = 0
@@ -730,17 +715,18 @@ def vigilar_timeouts():
                     cerrado["liberar_vivo"] = True
                     ts_fin_qso.append(cerrado)
             else:
-                # 1. Al cumplirse el tiempo teórico de desconexión, verificar con la API real de BM
+                # 1. Al cumplirse el tiempo de inactividad RF del TG dinámico (tiempo_perdida_tg + 60s)
                 if inactividad_rf >= t_cierre:
                     rep_id_ev = int(info.get("rep_id", 0))
                     slot_ev = int(info.get("slot", 0))
+                    enlaces_rep = None
 
                     if api_sync_hab and rep_id_ev > 0:
                         if rep_id_ev not in cache_consultas_rep:
                             cache_consultas_rep[rep_id_ev] = consultar_enlaces_bm_rep(rep_id_ev)
-                        ok_api, enlaces_rep = cache_consultas_rep[rep_id_ev]
-
+                        ok_api, enlaces_rep_api = cache_consultas_rep[rep_id_ev]
                         if ok_api:
+                            enlaces_rep = enlaces_rep_api
                             lista_slot = enlaces_rep.get(slot_ev, [])
                             tg_prin = elegir_tg_principal_slot(lista_slot, clave)
                             if tg_prin > 0:
@@ -748,29 +734,13 @@ def vigilar_timeouts():
                             else:
                                 tgs_enlazados_bm.pop((rep_id_ev, slot_ev), None)
 
+                            # Si el TG sigue presente en la lista estática de BM (ej. Control Web), no liberarlo
                             if info["tg"] in lista_slot:
-                                if (ahora - info.get("ultimo_aviso_retenido", 0)) >= 120:
-                                    info["ultimo_aviso_retenido"] = ahora
-                                    print(
-                                        f"⏳ Tiempo teórico ({t_cierre}s) cumplido en {info['rep_nombre']} [{info['slot_txt']}] "
-                                        f"TG {info['tg']}, pero API BM confirma que sigue conectado.",
-                                        flush=True,
-                                    )
-                                continue
-                            else:
-                                liberado = estado_ts.pop(clave)
-                                liberado["clave"] = clave
-                                liberado["enlaces_actuales_rep"] = enlaces_rep
-                                liberado["motivo_extra"] = "Confirmado por API BrandMeister"
-                                ts_liberados.append(liberado)
-                                continue
-                        else:
-                            if inactividad_rf < (t_cierre + 180):
                                 continue
 
                     liberado = estado_ts.pop(clave)
                     liberado["clave"] = clave
-                    liberado["enlaces_actuales_rep"] = None
+                    liberado["enlaces_actuales_rep"] = enlaces_rep
                     liberado["motivo_extra"] = ""
                     ts_liberados.append(liberado)
 
