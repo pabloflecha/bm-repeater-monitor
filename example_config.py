@@ -37,6 +37,11 @@ tiempo_fin_qso = 180
 # Segundos de inactividad tras los cuales se asume que el TG dinámico se desconectó del repetidor
 tiempo_perdida_tg = 600
 
+# Demora máxima aceptable (en segundos) de los paquetes recibidos desde BrandMeister.
+# Si los paquetes superan este atraso, se descartan y se emite aviso de falla/demora en BM
+# tanto por Telegram como en el panel web, avisando nuevamente cuando se normalice.
+max_lag_segundos = 60
+
 
 # --- TELEMETRÍA RF Y LOGS ---
 
@@ -58,3 +63,17 @@ telegram_api_id = ""
 
 # Token del Bot entregado por @BotFather (ej: "123456789:ABCdefGHIjklMNOpqrSTUvwxYZ")
 telegram_api_hash = ""
+
+
+# --- PANEL WEB E HISTÓRICO (OPCIONAL) ---
+
+# Título mostrado en el panel web
+web_titulo = "Monitor DMR BrandMeister"
+
+# Dirección y puerto de escucha del servidor web (usa "127.0.0.1" si usas Caddy/Nginx como proxy)
+web_host = "0.0.0.0"
+web_port = 8080
+
+# Horas de retención de los resúmenes de QSO en el histórico web
+historico_horas = 48
+
