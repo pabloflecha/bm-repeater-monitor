@@ -1,6 +1,8 @@
 import socketio
 import json
 import requests
+import signal
+import sys
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -31,6 +33,11 @@ bm_ultimo_lag = 0
 bm_paquetes_demorados = 0
 bm_ultimo_detalle = ""
 bm_ultimo_sync_db = 0
+
+# Auto-calibración de corrimiento fijo de reloj en el Master de BrandMeister
+bm_clock_offset = 0
+bm_offset_candidato = 0
+bm_offset_candidato_en = 0
 
 
 def obtener_bm_api_key():
@@ -459,6 +466,90 @@ def sincronizar_enlaces_bm(forzar=False):
                     )
                 except Exception as e:
                     print(f"[Error DB liberar slot sin enlace] {e}", flush=True)
+
+
+def ajustar_lag_reloj_master(lag_bruto, evento, rep_id, ahora):
+    """
+    Detecta si el servidor Master de BrandMeister tiene un corrimiento fijo de reloj
+    (ej. +1200s constantes en Start/Stop respecto al reloj NTP de la Raspberry Pi)
+    y lo descuenta para no descartar transmisiones en vivo ni disparar falsas alarmas.
+    """
+    global bm_clock_offset, bm_offset_candidato, bm_offset_candidato_en
+
+    # Si el Master volvió a hora normal (lag_bruto cerca de 0), limpiar offset
+    if bm_clock_offset > 0 and lag_bruto < (bm_clock_offset - 60):
+        print(f"🕒 Reloj del Master BrandMeister re-sincronizado (offset previo {bm_clock_offset}s eliminado).", flush=True)
+        bm_clock_offset = 0
+        bm_offset_candidato = 0
+
+    # Calibrar offset solo con eventos Session-Start en vivo de nuestra propia repetidora
+    if evento == "Session-Start" and rep_id in cfg.repeater and 120 <= lag_bruto <= 7200:
+        if bm_clock_offset == 0:
+            if (
+                bm_offset_candidato > 0
+                and (ahora - bm_offset_candidato_en) <= 1800
+                and abs(lag_bruto - bm_offset_candidato) <= 15
+            ):
+                bm_clock_offset = int(round((lag_bruto + bm_offset_candidato) / 2))
+                bm_offset_candidato = 0
+                print(
+                    f"🕒 Corrimiento fijo de reloj detectado en Master BM: +{bm_clock_offset}s (se compensará automáticamente).",
+                    flush=True,
+                )
+            else:
+                bm_offset_candidato = lag_bruto
+                bm_offset_candidato_en = ahora
+
+    if bm_clock_offset > 0 and abs(lag_bruto - bm_clock_offset) <= 90:
+        return max(0, lag_bruto - bm_clock_offset)
+
+    return lag_bruto
+
+
+def guardar_qso_pendientes_al_salir():
+    """
+    Volcar a historico_qso cualquier QSO activo en memoria antes de reiniciar/detener
+    el servicio, evitando perder registros si se reinicia antes de tiempo_fin_qso.
+    """
+    tgs_fijos = getattr(cfg, "tg_estaticos", [])
+    tgs_locales = getattr(cfg, "tg_locales", [9])
+    retencion_horas = int(getattr(cfg, "historico_horas", 48))
+
+    for clave, info in list(estado_ts.items()):
+        if info.get("cambios", 0) <= info.get("cambios_guardados", 0):
+            continue
+        hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
+        if info["tg"] in tgs_locales:
+            tipo_evento = "TG local (solo RF)"
+        elif info["tg"] in tgs_fijos:
+            tipo_evento = "TG estático"
+        elif info["estado"] == "SOLICITADO":
+            tipo_evento = "TG dinámico (Solicitud)"
+        else:
+            tipo_evento = "TG dinámico (Fin de QSO)"
+        try:
+            db.guardar_resumen_qso(
+                timestamp_fin=info["ultima_actividad"],
+                hora_utc=hora_fin,
+                tipo_evento=tipo_evento,
+                rep_nombre=info["rep_nombre"],
+                slot_txt=info["slot_txt"],
+                tg=info["tg"],
+                tg_nombre=info["tg_nombre"],
+                participantes=info["participantes"],
+                cambios=info["cambios"],
+                ultimo_rf=info.get("ultimo_rf", ""),
+                retencion_horas=retencion_horas,
+            )
+            info["cambios_guardados"] = info["cambios"]
+        except Exception as e:
+            print(f"[Error guardando QSO al salir] {e}", flush=True)
+
+
+def _manejar_senal_salida(signum, frame):
+    print("🛑 Deteniendo monitor y guardando QSOs pendientes en histórico...", flush=True)
+    guardar_qso_pendientes_al_salir()
+    sys.exit(0)
 
 
 def evaluar_salud_bm(lag, max_lag, tg, indicativo, ahora):
@@ -1016,7 +1107,8 @@ def on_mqtt(data):
 
     marca_tiempo = inicio if evento == "Session-Start" else (fin if fin > 0 else inicio)
     if marca_tiempo > 0:
-        lag = ahora - marca_tiempo
+        lag_bruto = ahora - marca_tiempo
+        lag = ajustar_lag_reloj_master(lag_bruto, evento, rep_id, ahora)
         if lag > max_lag and es_teardown_propio:
             # No disparar falsa falla de BM ni descartar la transmisión de nuestra propia repetidora
             if getattr(cfg, "verbose", False):
@@ -1068,10 +1160,10 @@ def on_mqtt(data):
         if tg in tgs_locales:
             return
 
-        if tg in tgs_dinamicos_activos:
+        if tg in tgs_dinamicos_activos or tg in tgs_fijos:
             controles_act = db.obtener_todos_controles()
             for clave, info in estado_ts.items():
-                if info["tg"] == tg and (ahora - info["ultima_actividad_rf"]) < t_perdida:
+                if info["tg"] == tg and (tg in tgs_fijos or (ahora - info["ultima_actividad_rf"]) < t_perdida):
                     try:
                         db.registrar_tx_inicio(
                             clave=clave,
@@ -1143,7 +1235,8 @@ def on_mqtt(data):
     paquetes_vistos.append(huella_firma)
 
     duracion = max(0, fin - inicio)
-    hora_utc = datetime.fromtimestamp(inicio, tz=timezone.utc).strftime("%H:%M:%S")
+    ts_ref_hora = ahora if (inicio <= 0 or abs(ahora - inicio) > 90) else inicio
+    hora_utc = datetime.fromtimestamp(ts_ref_hora, tz=timezone.utc).strftime("%H:%M:%S")
     rf_txt = formatear_rf(llamada)
     usuario_txt = formatear_usuario(indicativo, nombre, rf_txt)
 
@@ -1374,11 +1467,11 @@ def on_mqtt(data):
     if tg in tgs_locales:
         return
 
-    # 2. Tráfico entrante desde internet hacia un TG dinámico o controlado por web enlazado en la repetidora
-    if tg in tgs_dinamicos_activos:
+    # 2. Tráfico entrante desde internet hacia un TG dinámico, estático o controlado por web enlazado en la repetidora
+    if tg in tgs_dinamicos_activos or tg in tgs_fijos:
         atendido = False
         for clave, info in estado_ts.items():
-            if info["tg"] == tg and (ahora - info["ultima_actividad_rf"]) < t_perdida:
+            if info["tg"] == tg and (tg in tgs_fijos or (ahora - info["ultima_actividad_rf"]) < t_perdida):
                 atendido = True
                 if duracion < cfg.min_duration:
                     try:
@@ -1432,6 +1525,59 @@ def on_mqtt(data):
                     enviar_telegram(texto)
                 elif cfg.verbose:
                     print(f"🌐 Cambio internet en TG dinámico {tg}: {indicativo} ({duracion}s)", flush=True)
+
+        # Si está enlazado en un TG estático sin sesión RF previa, crear la sesión en estado_ts
+        if not atendido and tg in tgs_fijos:
+            if duracion >= cfg.min_duration:
+                for rep_fijo in cfg.repeater:
+                    rep_fijo = int(rep_fijo)
+                    # Buscar en qué slot está enlazado este TG estático (por defecto TS2 si no figura en mapa)
+                    slot_fijo = next(
+                        (s for (r_id, s), t_id in tgs_enlazados_bm.items() if r_id == rep_fijo and t_id == tg),
+                        2,
+                    )
+                    clave_fija = f"rep_{rep_fijo}_ts{slot_fijo}"
+                    slot_txt_fijo = f"TS{slot_fijo}" if slot_fijo in (1, 2) else "Simplex"
+                    nombre_rep_fijo = obtener_info_repetidora_bm(rep_fijo)
+                    tg_nom_fijo = tg_nombre or tg_nombres_cache.get(tg, "")
+                    etiqueta_ext = f"{indicativo} (net)"
+                    estado_ts[clave_fija] = {
+                        "estado": "CONFIRMADO",
+                        "rep_id": rep_fijo,
+                        "slot": slot_fijo,
+                        "tg": tg,
+                        "tg_nombre": tg_nom_fijo,
+                        "rep_nombre": nombre_rep_fijo,
+                        "slot_txt": slot_txt_fijo,
+                        "ultima_actividad": ahora,
+                        "ultima_actividad_rf": ahora,
+                        "participantes": [etiqueta_ext],
+                        "cambios": 1,
+                        "cambios_guardados": 0,
+                        "ultimo_rf": rf_txt,
+                        "aviso_internet_enviado": True,
+                    }
+                    try:
+                        db.sincronizar_estado_vivo(
+                            clave=clave_fija,
+                            tipo="slot",
+                            rep_id=rep_fijo,
+                            rep_nombre=nombre_rep_fijo,
+                            slot=slot_fijo,
+                            slot_txt=slot_txt_fijo,
+                            tg=tg,
+                            tg_nombre=tg_nom_fijo,
+                            tg_tipo="ESTATICO",
+                            estado="CONFIRMADO",
+                            participantes=[etiqueta_ext],
+                            cambios=1,
+                            ultimo_rf=rf_txt,
+                            ultima_actividad=ahora,
+                        )
+                    except Exception as e:
+                        print(f"[Error DB sync Estático Net] {e}", flush=True)
+                    atendido = True
+                    break
 
         # Si está enlazado vía Control Web sin sesión RF previa, crear la sesión en estado_ts para registrar la rueda
         if not atendido:
@@ -1556,6 +1702,8 @@ def on_mqtt(data):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _manejar_senal_salida)
+    signal.signal(signal.SIGINT, _manejar_senal_salida)
     print("🚀 Iniciando monitor inteligente de estado de repetidora...", flush=True)
     db.inicializar_db()
     db.inicializar_slots_repetidora(cfg.repeater)
