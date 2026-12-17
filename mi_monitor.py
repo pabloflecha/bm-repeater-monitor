@@ -247,6 +247,7 @@ def verificar_controles_web_expirados(ahora):
                 tg_nombre=obtener_nombre_tg_bm(tg_remanente),
                 tg_tipo=clasificar_tg(tg_remanente, tgs_fijos, tgs_locales),
                 mantener_rueda=False,
+                forzar=True,
             )
         else:
             db.marcar_slot_libre(
@@ -332,6 +333,7 @@ def procesar_liberacion_dinamica(info, enlaces_actuales_rep=None, motivo_extra="
                 tg_nombre=obtener_nombre_tg_bm(tg_reemplazo),
                 tg_tipo=tg_tipo_nuevo,
                 mantener_rueda=False,
+                forzar=True,
             )
         else:
             db.marcar_slot_libre(
@@ -448,6 +450,7 @@ def sincronizar_enlaces_bm(forzar=False):
                         tg_nombre=tg_nombre,
                         tg_tipo=tg_tipo,
                         mantener_rueda=mantener_rueda,
+                        forzar=(info_activa is None),
                     )
                 except Exception as e:
                     print(f"[Error DB sync enlace BM] {e}", flush=True)
@@ -778,7 +781,7 @@ def vigilar_timeouts():
         ahora = int(time.time())
 
         try:
-            db.limpiar_tx_colgados(max(180, max_lag + 120))
+            db.limpiar_tx_colgados(180)
             verificar_controles_web_expirados(ahora)
             if ciclos % 6 == 0 and not bm_en_falla:
                 db.actualizar_estado_bm(
@@ -791,206 +794,209 @@ def vigilar_timeouts():
         except Exception as e:
             print(f"[Error DB mantenimiento] {e}", flush=True)
 
-        ts_fin_qso = []
-        ts_liberados = []
-        tgs_cerrados = []
-        cache_consultas_rep = {}
+        try:
+            ts_fin_qso = []
+            ts_liberados = []
+            tgs_cerrados = []
+            cache_consultas_rep = {}
 
-        for clave in list(estado_ts.keys()):
-            info = estado_ts[clave]
-            inactividad_rf = ahora - info["ultima_actividad_rf"]
-            inactividad_total = ahora - info["ultima_actividad"]
-            ctrl_web = db.obtener_control_enlace(clave)
-            es_controlado_web = bool(ctrl_web and int(ctrl_web.get("tg") or 0) == info["tg"])
-            es_sin_desconexion = (info["tg"] in tgs_fijos) or (info["tg"] in tgs_locales) or es_controlado_web
+            for clave in list(estado_ts.keys()):
+                info = estado_ts[clave]
+                inactividad_rf = ahora - info["ultima_actividad_rf"]
+                inactividad_total = ahora - info["ultima_actividad"]
+                ctrl_web = db.obtener_control_enlace(clave)
+                es_controlado_web = bool(ctrl_web and int(ctrl_web.get("tg") or 0) == info["tg"])
+                es_sin_desconexion = (info["tg"] in tgs_fijos) or (info["tg"] in tgs_locales) or es_controlado_web
 
-            if es_sin_desconexion:
-                if inactividad_total >= t_fin_qso:
-                    cerrado = estado_ts.pop(clave)
-                    cerrado["clave"] = clave
-                    cerrado["liberar_vivo"] = True
-                    ts_fin_qso.append(cerrado)
-            else:
-                # 1. Al cumplirse el tiempo de inactividad RF del TG dinámico (tiempo_perdida_tg + 60s)
-                if inactividad_rf >= t_cierre:
-                    rep_id_ev = int(info.get("rep_id", 0))
-                    slot_ev = int(info.get("slot", 0))
-                    enlaces_rep = None
-
-                    if api_sync_hab and rep_id_ev > 0:
-                        if rep_id_ev not in cache_consultas_rep:
-                            cache_consultas_rep[rep_id_ev] = consultar_enlaces_bm_rep(rep_id_ev)
-                        ok_api, enlaces_rep_api = cache_consultas_rep[rep_id_ev]
-                        if ok_api:
-                            enlaces_rep = enlaces_rep_api
-                            lista_slot = enlaces_rep.get(slot_ev, [])
-                            tg_prin = elegir_tg_principal_slot(lista_slot, clave)
-                            if tg_prin > 0:
-                                tgs_enlazados_bm[(rep_id_ev, slot_ev)] = tg_prin
-                            else:
-                                tgs_enlazados_bm.pop((rep_id_ev, slot_ev), None)
-
-                            # Si el TG sigue presente en la lista estática de BM (ej. Control Web), no liberarlo
-                            if info["tg"] in lista_slot:
-                                continue
-
-                    liberado = estado_ts.pop(clave)
-                    liberado["clave"] = clave
-                    liberado["enlaces_actuales_rep"] = enlaces_rep
-                    liberado["motivo_extra"] = ""
-                    ts_liberados.append(liberado)
-
-                # 2. Fin de QSO hablado (el TG sigue enlazado pero terminó la charla)
-                elif info["estado"] == "CONFIRMADO" and inactividad_total >= t_fin_qso:
-                    info["estado"] = "QSO_FINALIZADO"
-                    info["cambios_guardados"] = info["cambios"]
-                    copia = dict(info)
-                    copia["clave"] = clave
-                    copia["liberar_vivo"] = False
-                    ts_fin_qso.append(copia)
-
-        for clave in list(sesiones_tg_externo.keys()):
-            sesion = sesiones_tg_externo[clave]
-            if (ahora - sesion["ultima_actividad"]) >= t_fin_qso:
-                cerrada = sesiones_tg_externo.pop(clave)
-                cerrada["clave"] = clave
-                tgs_cerrados.append(cerrada)
-
-        for info in ts_fin_qso:
-            hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
-            lista_calls = ", ".join(info["participantes"])
-            rf_ultimo = info.get("ultimo_rf", "")
-            rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
-            ctrl_web = db.obtener_control_enlace(info["clave"])
-            es_ctrl_web = bool(ctrl_web and int(ctrl_web.get("tg") or 0) == info["tg"])
-
-            if info["tg"] in tgs_locales:
-                estado_enlace = "TG local (solo RF)"
-                tipo_evento = "TG local (solo RF)"
-            elif info["tg"] in tgs_fijos:
-                estado_enlace = "TG estático permanece conectado"
-                tipo_evento = "TG estático"
-            elif es_ctrl_web:
-                estado_enlace = "TG enlazado por Control Web"
-                tipo_evento = "TG Control Web"
-            else:
-                estado_enlace = "TG dinámico aún enlazado"
-                tipo_evento = "TG dinámico (Fin de QSO)"
-
-            texto = (
-                f"⏸️ Actividad finalizada ({estado_enlace})\n"
-                f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
-                f"📢 TG: {info['tg']} - {info['tg_nombre']}\n"
-                f"👥 Participaron: {lista_calls} ({info['cambios']} cambios)\n"
-                f"{rf_linea}"
-                f"🕒 Último PTT: {hora_fin} UTC"
-            )
-            print(f"⏸️ Fin de QSO en {info['rep_nombre']} [{info['slot_txt']}] TG {info['tg']}", flush=True)
-            enviar_telegram(texto)
-
-            try:
-                db.guardar_resumen_qso(
-                    timestamp_fin=info["ultima_actividad"],
-                    hora_utc=hora_fin,
-                    tipo_evento=tipo_evento,
-                    rep_nombre=info["rep_nombre"],
-                    slot_txt=info["slot_txt"],
-                    tg=info["tg"],
-                    tg_nombre=info["tg_nombre"],
-                    participantes=info["participantes"],
-                    cambios=info["cambios"],
-                    ultimo_rf=rf_ultimo,
-                    retencion_horas=retencion_horas,
-                )
-                rep_id_ev = int(info.get("rep_id", 0))
-                slot_ev = int(info.get("slot", 0))
-                sigue_enlazado = (
-                    info["tg"] in tgs_fijos
-                    or es_ctrl_web
-                    or tgs_enlazados_bm.get((rep_id_ev, slot_ev)) == info["tg"]
-                )
-
-                if info.get("liberar_vivo") and not sigue_enlazado:
-                    db.marcar_slot_libre(
-                        info["clave"],
-                        rep_id=rep_id_ev,
-                        rep_nombre=info["rep_nombre"],
-                        slot=slot_ev,
-                        slot_txt=info["slot_txt"],
-                    )
-                elif sigue_enlazado and info.get("liberar_vivo"):
-                    db.sincronizar_slot_enlazado(
-                        clave=info["clave"],
-                        rep_id=rep_id_ev,
-                        rep_nombre=info["rep_nombre"],
-                        slot=slot_ev,
-                        slot_txt=info["slot_txt"],
-                        tg=info["tg"],
-                        tg_nombre=info["tg_nombre"],
-                        tg_tipo=clasificar_tg(info["tg"], tgs_fijos, tgs_locales),
-                        mantener_rueda=False,
-                    )
+                if es_sin_desconexion:
+                    if inactividad_total >= t_fin_qso:
+                        cerrado = estado_ts.pop(clave)
+                        cerrado["clave"] = clave
+                        cerrado["liberar_vivo"] = True
+                        ts_fin_qso.append(cerrado)
                 else:
-                    db.sincronizar_estado_vivo(
-                        clave=info["clave"],
-                        tipo="slot",
-                        rep_id=rep_id_ev,
+                    # 1. Al cumplirse el tiempo de inactividad RF del TG dinámico (tiempo_perdida_tg + 60s)
+                    if inactividad_rf >= t_cierre:
+                        rep_id_ev = int(info.get("rep_id", 0))
+                        slot_ev = int(info.get("slot", 0))
+                        enlaces_rep = None
+
+                        if api_sync_hab and rep_id_ev > 0:
+                            if rep_id_ev not in cache_consultas_rep:
+                                cache_consultas_rep[rep_id_ev] = consultar_enlaces_bm_rep(rep_id_ev)
+                            ok_api, enlaces_rep_api = cache_consultas_rep[rep_id_ev]
+                            if ok_api:
+                                enlaces_rep = enlaces_rep_api
+                                lista_slot = enlaces_rep.get(slot_ev, [])
+                                tg_prin = elegir_tg_principal_slot(lista_slot, clave)
+                                if tg_prin > 0:
+                                    tgs_enlazados_bm[(rep_id_ev, slot_ev)] = tg_prin
+                                else:
+                                    tgs_enlazados_bm.pop((rep_id_ev, slot_ev), None)
+
+                                # Si el TG sigue presente en la lista estática de BM (ej. Control Web), no liberarlo
+                                if info["tg"] in lista_slot:
+                                    continue
+
+                        liberado = estado_ts.pop(clave)
+                        liberado["clave"] = clave
+                        liberado["enlaces_actuales_rep"] = enlaces_rep
+                        liberado["motivo_extra"] = ""
+                        ts_liberados.append(liberado)
+
+                    # 2. Fin de QSO hablado (el TG sigue enlazado pero terminó la charla)
+                    elif info["estado"] == "CONFIRMADO" and inactividad_total >= t_fin_qso:
+                        info["estado"] = "QSO_FINALIZADO"
+                        info["cambios_guardados"] = info["cambios"]
+                        copia = dict(info)
+                        copia["clave"] = clave
+                        copia["liberar_vivo"] = False
+                        ts_fin_qso.append(copia)
+
+            for clave in list(sesiones_tg_externo.keys()):
+                sesion = sesiones_tg_externo[clave]
+                if (ahora - sesion["ultima_actividad"]) >= t_fin_qso:
+                    cerrada = sesiones_tg_externo.pop(clave)
+                    cerrada["clave"] = clave
+                    tgs_cerrados.append(cerrada)
+
+            for info in ts_fin_qso:
+                hora_fin = datetime.fromtimestamp(info["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
+                lista_calls = ", ".join(info["participantes"])
+                rf_ultimo = info.get("ultimo_rf", "")
+                rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
+                ctrl_web = db.obtener_control_enlace(info["clave"])
+                es_ctrl_web = bool(ctrl_web and int(ctrl_web.get("tg") or 0) == info["tg"])
+
+                if info["tg"] in tgs_locales:
+                    estado_enlace = "TG local (solo RF)"
+                    tipo_evento = "TG local (solo RF)"
+                elif info["tg"] in tgs_fijos:
+                    estado_enlace = "TG estático permanece conectado"
+                    tipo_evento = "TG estático"
+                elif es_ctrl_web:
+                    estado_enlace = "TG enlazado por Control Web"
+                    tipo_evento = "TG Control Web"
+                else:
+                    estado_enlace = "TG dinámico aún enlazado"
+                    tipo_evento = "TG dinámico (Fin de QSO)"
+
+                texto = (
+                    f"⏸️ Actividad finalizada ({estado_enlace})\n"
+                    f"🗼 Repetidora: {info['rep_nombre']} | 🔀 {info['slot_txt']}\n"
+                    f"📢 TG: {info['tg']} - {info['tg_nombre']}\n"
+                    f"👥 Participaron: {lista_calls} ({info['cambios']} cambios)\n"
+                    f"{rf_linea}"
+                    f"🕒 Último PTT: {hora_fin} UTC"
+                )
+                print(f"⏸️ Fin de QSO en {info['rep_nombre']} [{info['slot_txt']}] TG {info['tg']}", flush=True)
+                enviar_telegram(texto)
+
+                try:
+                    db.guardar_resumen_qso(
+                        timestamp_fin=info["ultima_actividad"],
+                        hora_utc=hora_fin,
+                        tipo_evento=tipo_evento,
                         rep_nombre=info["rep_nombre"],
-                        slot=slot_ev,
                         slot_txt=info["slot_txt"],
                         tg=info["tg"],
                         tg_nombre=info["tg_nombre"],
-                        tg_tipo=clasificar_tg(info["tg"], tgs_fijos, tgs_locales),
-                        estado="QSO_FINALIZADO",
                         participantes=info["participantes"],
                         cambios=info["cambios"],
                         ultimo_rf=rf_ultimo,
-                        ultima_actividad=info["ultima_actividad"],
+                        retencion_horas=retencion_horas,
                     )
-            except Exception as e:
-                print(f"[Error DB fin QSO] {e}", flush=True)
+                    rep_id_ev = int(info.get("rep_id", 0))
+                    slot_ev = int(info.get("slot", 0))
+                    sigue_enlazado = (
+                        info["tg"] in tgs_fijos
+                        or es_ctrl_web
+                        or tgs_enlazados_bm.get((rep_id_ev, slot_ev)) == info["tg"]
+                    )
 
-        for info in ts_liberados:
-            procesar_liberacion_dinamica(
-                info,
-                enlaces_actuales_rep=info.get("enlaces_actuales_rep"),
-                motivo_extra=info.get("motivo_extra", ""),
-            )
+                    if info.get("liberar_vivo") and not sigue_enlazado:
+                        db.marcar_slot_libre(
+                            info["clave"],
+                            rep_id=rep_id_ev,
+                            rep_nombre=info["rep_nombre"],
+                            slot=slot_ev,
+                            slot_txt=info["slot_txt"],
+                        )
+                    elif sigue_enlazado and info.get("liberar_vivo"):
+                        db.sincronizar_slot_enlazado(
+                            clave=info["clave"],
+                            rep_id=rep_id_ev,
+                            rep_nombre=info["rep_nombre"],
+                            slot=slot_ev,
+                            slot_txt=info["slot_txt"],
+                            tg=info["tg"],
+                            tg_nombre=info["tg_nombre"],
+                            tg_tipo=clasificar_tg(info["tg"], tgs_fijos, tgs_locales),
+                            mantener_rueda=False,
+                            forzar=True,
+                        )
+                    else:
+                        db.sincronizar_estado_vivo(
+                            clave=info["clave"],
+                            tipo="slot",
+                            rep_id=rep_id_ev,
+                            rep_nombre=info["rep_nombre"],
+                            slot=slot_ev,
+                            slot_txt=info["slot_txt"],
+                            tg=info["tg"],
+                            tg_nombre=info["tg_nombre"],
+                            tg_tipo=clasificar_tg(info["tg"], tgs_fijos, tgs_locales),
+                            estado="QSO_FINALIZADO",
+                            participantes=info["participantes"],
+                            cambios=info["cambios"],
+                            ultimo_rf=rf_ultimo,
+                            ultima_actividad=info["ultima_actividad"],
+                        )
+                except Exception as e:
+                    print(f"[Error DB fin QSO] {e}", flush=True)
 
-        for sesion in tgs_cerrados:
-            hora_fin = datetime.fromtimestamp(sesion["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
-            lista_calls = ", ".join(sesion["participantes"])
-            rf_ultimo = sesion.get("ultimo_rf", "")
-            rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
-            texto = (
-                f"🏁 Fin de actividad en TG (por internet)\n"
-                f"📢 TG {sesion['tg']} - {sesion['tg_nombre']}\n"
-                f"👥 Participaron: {lista_calls}\n"
-                f"{rf_linea}"
-                f"🕒 Último PTT: {hora_fin} UTC"
-            )
-            enviar_telegram(texto)
-
-            try:
-                db.eliminar_tg_externo_vivo(sesion["clave"])
-                db.guardar_resumen_qso(
-                    timestamp_fin=sesion["ultima_actividad"],
-                    hora_utc=hora_fin,
-                    tipo_evento="TG externo (Internet)",
-                    rep_nombre="BrandMeister",
-                    slot_txt="Internet",
-                    tg=sesion["tg"],
-                    tg_nombre=sesion["tg_nombre"],
-                    participantes=sesion["participantes"],
-                    cambios=sesion.get("cambios", len(sesion["participantes"])),
-                    ultimo_rf=rf_ultimo,
-                    retencion_horas=retencion_horas,
+            for info in ts_liberados:
+                procesar_liberacion_dinamica(
+                    info,
+                    enlaces_actuales_rep=info.get("enlaces_actuales_rep"),
+                    motivo_extra=info.get("motivo_extra", ""),
                 )
-            except Exception as e:
-                print(f"[Error DB TG externo] {e}", flush=True)
 
-        sincronizar_enlaces_bm(forzar=False)
+            for sesion in tgs_cerrados:
+                hora_fin = datetime.fromtimestamp(sesion["ultima_actividad"], tz=timezone.utc).strftime("%H:%M:%S")
+                lista_calls = ", ".join(sesion["participantes"])
+                rf_ultimo = sesion.get("ultimo_rf", "")
+                rf_linea = f"📶 Última señal: {rf_ultimo}\n" if rf_ultimo else ""
+                texto = (
+                    f"🏁 Fin de actividad en TG (por internet)\n"
+                    f"📢 TG {sesion['tg']} - {sesion['tg_nombre']}\n"
+                    f"👥 Participaron: {lista_calls}\n"
+                    f"{rf_linea}"
+                    f"🕒 Último PTT: {hora_fin} UTC"
+                )
+                enviar_telegram(texto)
 
+                try:
+                    db.eliminar_tg_externo_vivo(sesion["clave"])
+                    db.guardar_resumen_qso(
+                        timestamp_fin=sesion["ultima_actividad"],
+                        hora_utc=hora_fin,
+                        tipo_evento="TG externo (Internet)",
+                        rep_nombre="BrandMeister",
+                        slot_txt="Internet",
+                        tg=sesion["tg"],
+                        tg_nombre=sesion["tg_nombre"],
+                        participantes=sesion["participantes"],
+                        cambios=sesion.get("cambios", len(sesion["participantes"])),
+                        ultimo_rf=rf_ultimo,
+                        retencion_horas=retencion_horas,
+                    )
+                except Exception as e:
+                    print(f"[Error DB TG externo] {e}", flush=True)
+
+            sincronizar_enlaces_bm(forzar=False)
+        except Exception as e:
+            print(f"[Error ciclo vigilante] {e}", flush=True)
 
 @sio.event
 def connect():
@@ -1192,7 +1198,7 @@ def on_mqtt(data):
                             slot_txt=info["slot_txt"],
                             tg=tg,
                             tg_nombre=tg_nombre or info["tg_nombre"],
-                            tg_tipo="DINAMICO",
+                            tg_tipo=clasificar_tg(tg, tgs_fijos, tgs_locales),
                             tx_indicativo=indicativo,
                             tx_nombre=nombre,
                             tx_origen="NET",
@@ -1521,7 +1527,7 @@ def on_mqtt(data):
                         slot_txt=info["slot_txt"],
                         tg=tg,
                         tg_nombre=tg_nombre or info["tg_nombre"],
-                        tg_tipo="DINAMICO",
+                        tg_tipo=clasificar_tg(tg, tgs_fijos, tgs_locales),
                         estado=info["estado"],
                         participantes=info["participantes"],
                         cambios=info["cambios"],
@@ -1531,7 +1537,7 @@ def on_mqtt(data):
                 except Exception as e:
                     print(f"[Error DB sync Dinámico] {e}", flush=True)
 
-                if not info.get("aviso_internet_enviado", False):
+                if not info.get("aviso_internet_enviado", False) and tg not in tgs_fijos:
                     info["aviso_internet_enviado"] = True
                     texto = (
                         f"🌐 Actividad en TG dinámico enlazado (por internet)\n"

@@ -560,22 +560,30 @@ def sincronizar_slot_enlazado(
     tg_nombre,
     tg_tipo,
     mantener_rueda=False,
+    forzar=False,
 ):
     ahora = int(time.time())
     tg = int(tg or 0)
     with _conectar() as conn:
         fila = conn.execute(
             """
-            SELECT tg, tg_nombre, estado, tx_activo, participantes_json, cambios, ultimo_rf, ultima_actividad
+            SELECT tg, tg_nombre, estado, tx_activo, tx_inicio, participantes_json, cambios, ultimo_rf, ultima_actividad
             FROM estado_vivo
             WHERE clave = ?
             """,
             (clave,),
         ).fetchone()
 
-        # No interrumpir una transmisión en vivo o un QSO activo
-        if fila and (fila["tx_activo"] == 1 or fila["estado"] in ("CONFIRMADO", "SOLICITADO")):
-            if fila["tg"] == tg:
+        tx_en_vivo = bool(
+            fila
+            and fila["tx_activo"] == 1
+            and fila["tx_inicio"]
+            and (ahora - int(fila["tx_inicio"])) <= 180
+        )
+
+        # Nunca interrumpir una transmisión en vivo real; solo omitir CONFIRMADO/SOLICITADO cuando no es cierre forzado
+        if tx_en_vivo or (not forzar and fila and fila["estado"] in ("CONFIRMADO", "SOLICITADO")):
+            if fila and fila["tg"] == tg:
                 conn.execute(
                     """
                     UPDATE estado_vivo

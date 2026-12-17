@@ -1136,6 +1136,7 @@ def api_control_conectar():
         tg_nombre=tg_nombre,
         tg_tipo="ESTATICO" if tg in tgs_fijos else "DINAMICO",
         mantener_rueda=False,
+        forzar=True,
     )
 
     tg_label = f"{tg} - {tg_nombre}" if tg_nombre else str(tg)
@@ -1220,6 +1221,7 @@ def api_control_desconectar():
             tg_nombre=obtener_nombre_tg_bm(tg_rem),
             tg_tipo="ESTATICO" if tg_rem in tgs_fijos else "DINAMICO",
             mantener_rueda=False,
+            forzar=True,
         )
     else:
         db.marcar_slot_libre(clave, rep_id=rep_id, rep_nombre=rep_nombre, slot=slot, slot_txt=slot_txt)
