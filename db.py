@@ -106,6 +106,59 @@ def inicializar_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS estadisticas_tg (
+                slot_txt TEXT NOT NULL,
+                tg INTEGER NOT NULL,
+                tg_nombre TEXT DEFAULT '',
+                qso_count INTEGER DEFAULT 0,
+                cambios_total INTEGER DEFAULT 0,
+                ultimo_uso INTEGER DEFAULT 0,
+                PRIMARY KEY (slot_txt, tg)
+            )
+            """
+        )
+        # Migración única e idempotente desde historico_qso hacia estadisticas_tg
+        ya_migrado = conn.execute(
+            "SELECT 1 FROM estado_sistema WHERE clave = 'estadisticas_tg_init'"
+        ).fetchone()
+        if not ya_migrado:
+            filas_hist = conn.execute(
+                """
+                SELECT UPPER(TRIM(slot_txt)) AS slot_norm, tg, tg_nombre, cambios, timestamp_fin
+                FROM historico_qso
+                WHERE UPPER(TRIM(slot_txt)) IN ('TS1', 'TS2') AND tg > 0 AND tg != 4000
+                ORDER BY timestamp_fin ASC, id ASC
+                """
+            ).fetchall()
+            for fh in filas_hist:
+                conn.execute(
+                    """
+                    INSERT INTO estadisticas_tg (
+                        slot_txt, tg, tg_nombre, qso_count, cambios_total, ultimo_uso
+                    ) VALUES (?, ?, ?, 1, ?, ?)
+                    ON CONFLICT(slot_txt, tg) DO UPDATE SET
+                        tg_nombre = CASE WHEN excluded.tg_nombre != '' THEN excluded.tg_nombre ELSE estadisticas_tg.tg_nombre END,
+                        qso_count = estadisticas_tg.qso_count + 1,
+                        cambios_total = estadisticas_tg.cambios_total + excluded.cambios_total,
+                        ultimo_uso = MAX(estadisticas_tg.ultimo_uso, excluded.ultimo_uso)
+                    """,
+                    (
+                        fh["slot_norm"],
+                        int(fh["tg"]),
+                        (fh["tg_nombre"] or "").strip(),
+                        max(0, int(fh["cambios"] or 0)),
+                        int(fh["timestamp_fin"] or 0),
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO estado_sistema (clave, valor_json, actualizado_en)
+                VALUES ('estadisticas_tg_init', '{"ok": true}', ?)
+                """,
+                (int(time.time()),),
+            )
 
 
 def registrar_control_enlace(rep_id, slot, tg, tg_nombre="", duracion_minutos=15):
@@ -730,6 +783,12 @@ def guardar_resumen_qso(
     ultimo_rf,
     retencion_horas=48,
 ):
+    ts_int = int(timestamp_fin)
+    slot_norm = (slot_txt or "").strip().upper()
+    tg_int = int(tg or 0)
+    tg_nom_limpio = (tg_nombre or "").strip()
+    cambios_int = max(0, int(cambios or 0))
+
     with _conectar() as conn:
         conn.execute(
             """
@@ -739,18 +798,32 @@ def guardar_resumen_qso(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                int(timestamp_fin),
+                ts_int,
                 hora_utc or "",
                 tipo_evento or "",
                 rep_nombre or "",
                 slot_txt or "",
-                int(tg or 0),
-                tg_nombre or "",
+                tg_int,
+                tg_nom_limpio,
                 json.dumps(list(participantes or []), ensure_ascii=False),
-                int(cambios or 0),
+                cambios_int,
                 ultimo_rf or "",
             ),
         )
+        if slot_norm in ("TS1", "TS2") and tg_int > 0 and tg_int != 4000:
+            conn.execute(
+                """
+                INSERT INTO estadisticas_tg (
+                    slot_txt, tg, tg_nombre, qso_count, cambios_total, ultimo_uso
+                ) VALUES (?, ?, ?, 1, ?, ?)
+                ON CONFLICT(slot_txt, tg) DO UPDATE SET
+                    tg_nombre = CASE WHEN excluded.tg_nombre != '' THEN excluded.tg_nombre ELSE estadisticas_tg.tg_nombre END,
+                    qso_count = estadisticas_tg.qso_count + 1,
+                    cambios_total = estadisticas_tg.cambios_total + excluded.cambios_total,
+                    ultimo_uso = MAX(estadisticas_tg.ultimo_uso, excluded.ultimo_uso)
+                """,
+                (slot_norm, tg_int, tg_nom_limpio, cambios_int, ts_int),
+            )
         limite = int(time.time()) - int(retencion_horas * 3600)
         conn.execute("DELETE FROM historico_qso WHERE timestamp_fin < ?", (limite,))
 
@@ -838,3 +911,29 @@ def obtener_historico(horas=48, limite=200):
         eventos.append(item)
 
     return {"horas": horas, "eventos": eventos}
+
+
+def obtener_ranking_tg(limite=5):
+    limite = max(1, min(50, int(limite or 5)))
+    slots = {"TS1": [], "TS2": []}
+    try:
+        with _conectar() as conn:
+            for slot in ("TS1", "TS2"):
+                filas = conn.execute(
+                    """
+                    SELECT slot_txt, tg, tg_nombre, qso_count, cambios_total, ultimo_uso
+                    FROM estadisticas_tg
+                    WHERE slot_txt = ? AND tg > 0 AND tg != 4000
+                    ORDER BY qso_count DESC, cambios_total DESC, ultimo_uso DESC
+                    LIMIT ?
+                    """,
+                    (slot, limite),
+                ).fetchall()
+                slots[slot] = [dict(f) for f in filas]
+    except Exception:
+        pass
+    return {
+        "limite": limite,
+        "actualizado_en": int(time.time()),
+        "slots": slots,
+    }

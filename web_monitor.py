@@ -36,9 +36,11 @@ def obtener_config_control():
     cooldown_seg = int(getattr(cfg, "control_cooldown_segundos", 20))
     tgs_rapidos = [int(t) for t in getattr(cfg, "control_tgs_rapidos", []) if int(t) > 0]
 
+    admin_habilitado = bool(admin_pw)
     habilitado = bool(bm_key and admin_pw and slots_hab and reps)
     return {
         "habilitado": habilitado,
+        "admin_habilitado": admin_habilitado,
         "bm_key": bm_key,
         "admin_pw": admin_pw,
         "slots": slots_hab,
@@ -51,7 +53,7 @@ def obtener_config_control():
 
 def es_admin_autenticado():
     info = obtener_config_control()
-    if not info["habilitado"]:
+    if not info["admin_habilitado"]:
         return False
     return bool(session.get("admin_ok") is True)
 
@@ -455,6 +457,111 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     .ctrl-msg.ok { display: block; background: rgba(34, 197, 94, 0.15); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
     .ctrl-msg.err { display: block; background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
 
+    /* Ranking Top 5 TGs por TimeSlot (solo visible autenticado) */
+    .ranking-section {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid rgba(51, 65, 85, 0.75);
+    }
+    .ranking-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .ranking-title { font-weight: 700; font-size: 0.96rem; color: #f8fafc; }
+    .ranking-sub { font-size: 0.8rem; color: var(--muted); }
+    .ranking-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+    }
+    .ranking-card {
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .ranking-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-weight: 700;
+      font-size: 0.92rem;
+      color: #e2e8f0;
+    }
+    .ranking-list { display: flex; flex-direction: column; gap: 9px; }
+    .rank-row {
+      background: rgba(30, 41, 59, 0.65);
+      border: 1px solid rgba(51, 65, 85, 0.65);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .rank-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.86rem;
+    }
+    .rank-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .rank-pos {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      font-weight: 800;
+      flex-shrink: 0;
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+    }
+    .rank-pos.p1 { background: rgba(245, 158, 11, 0.25); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.5); }
+    .rank-pos.p2 { background: rgba(203, 213, 225, 0.2); color: #f1f5f9; border: 1px solid rgba(203, 213, 225, 0.45); }
+    .rank-pos.p3 { background: rgba(194, 120, 72, 0.25); color: #fdba74; border: 1px solid rgba(194, 120, 72, 0.5); }
+    .rank-tg {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #f8fafc;
+      font-weight: 600;
+    }
+    .rank-stats {
+      font-size: 0.78rem;
+      color: #7dd3fc;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .rank-bar-bg {
+      margin-top: 6px;
+      height: 5px;
+      background: rgba(51, 65, 85, 0.6);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .rank-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #22c55e);
+      border-radius: 999px;
+    }
+    .rank-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
     .filter-input {
       background: var(--card); border: 1px solid var(--card-border); color: var(--text);
       padding: 7px 12px; border-radius: 8px; font-size: 0.88rem; width: 260px; max-width: 100%;
@@ -503,13 +610,14 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       <div class="ctrl-panel">
         <div class="ctrl-top">
           <div>
-            <div class="ctrl-title">🎛️ Control de Talkgroups por TimeSlot</div>
+            <div id="ctrl-title" class="ctrl-title">🎛️ Control de Talkgroups por TimeSlot</div>
             <div id="ctrl-subtitle" class="ctrl-sub">Enlace temporal independiente por ranura con desconexión automática por inactividad</div>
           </div>
           <div id="ctrl-auth-area"></div>
         </div>
         <div id="ctrl-msg" class="ctrl-msg"></div>
         <div id="ctrl-body"></div>
+        <div id="ranking-body"></div>
       </div>
     </div>
 
@@ -549,6 +657,10 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     let serverOffset = 0;
     let ultimoLiveData = null;
     let controlRenderHash = "";
+    let rankingCache = null;
+    let rankingRenderHash = "";
+    let ultimoFetchRanking = 0;
+    let rankingCargando = false;
 
     function esc(str) {
       return String(str || "")
@@ -740,6 +852,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         if (res.ok) {
           limpiarMensajeControl();
           controlRenderHash = "";
+          rankingRenderHash = "";
+          ultimoFetchRanking = 0;
           await actualizarVivo();
         } else {
           mostrarMensajeControl(res.error || "Contraseña incorrecta", false);
@@ -754,6 +868,11 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         await fetch("/api/control/logout", { method: "POST" });
         limpiarMensajeControl();
         controlRenderHash = "";
+        rankingCache = null;
+        rankingRenderHash = "";
+        ultimoFetchRanking = 0;
+        const rb = document.getElementById("ranking-body");
+        if (rb) rb.innerHTML = "";
         await actualizarVivo();
       } catch (e) {}
     }
@@ -808,23 +927,173 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       }
     }
 
+    function renderRanking(datos, ahora) {
+      const box = document.getElementById("ranking-body");
+      if (!box) return;
+      if (!datos || !datos.slots) {
+        box.innerHTML = "";
+        return;
+      }
+
+      const ts1 = datos.slots.TS1 || [];
+      const ts2 = datos.slots.TS2 || [];
+      const firma = JSON.stringify({ ts1, ts2 });
+      const minutoBucket = Math.floor((ahora || 0) / 60);
+      const nuevoHash = `${firma}|${minutoBucket}`;
+      if (nuevoHash === rankingRenderHash) {
+        return;
+      }
+      rankingRenderHash = nuevoHash;
+
+      function renderSlotRanking(slotLabel, lista) {
+        if (!lista || lista.length === 0) {
+          return `
+            <div class="ranking-card">
+              <div class="ranking-card-head">
+                <span>🏆 Top 5 · ${esc(slotLabel)}</span>
+                <span class="ranking-sub">Sin datos aún</span>
+              </div>
+              <div class="tg-empty" style="padding:6px 0;">Todavía no hay QSOs registrados en ${esc(slotLabel)}.</div>
+            </div>
+          `;
+        }
+
+        const maxQso = Math.max(1, ...lista.map(x => Number(x.qso_count || 0)));
+        const totalQso = lista.reduce((acc, x) => acc + Number(x.qso_count || 0), 0);
+
+        const itemsHtml = lista.map((item, idx) => {
+          const pos = idx + 1;
+          const posClass = pos === 1 ? "p1" : (pos === 2 ? "p2" : (pos === 3 ? "p3" : ""));
+          const qso = Number(item.qso_count || 0);
+          const cambios = Number(item.cambios_total || 0);
+          const pct = Math.max(6, Math.round((qso / maxQso) * 100));
+          const nomTxt = item.tg_nombre ? ` — ${esc(item.tg_nombre)}` : "";
+          const qsoTxt = qso === 1 ? "1 QSO" : `${qso} QSOs`;
+          const cambiosTxt = cambios === 1 ? "1 cambio" : `${cambios} cambios`;
+          const ultTxt = item.ultimo_uso ? fmtHace(Number(item.ultimo_uso), ahora) : "sin fecha";
+          return `
+            <div class="rank-row">
+              <div class="rank-top">
+                <div class="rank-left">
+                  <span class="rank-pos ${posClass}">${pos}</span>
+                  <span class="rank-tg" title="TG ${esc(item.tg)}${nomTxt}">TG ${esc(item.tg)}${nomTxt}</span>
+                </div>
+                <span class="rank-stats mono">${qsoTxt}</span>
+              </div>
+              <div class="rank-bar-bg">
+                <div class="rank-bar-fill" style="width:${pct}%;"></div>
+              </div>
+              <div class="rank-meta">
+                <span>${cambiosTxt} acumulados</span>
+                <span>Último: ${ultTxt}</span>
+              </div>
+            </div>
+          `;
+        }).join("");
+
+        return `
+          <div class="ranking-card">
+            <div class="ranking-card-head">
+              <span>🏆 Top 5 · ${esc(slotLabel)}</span>
+              <span class="ranking-sub">${totalQso} QSOs en Top 5</span>
+            </div>
+            <div class="ranking-list">${itemsHtml}</div>
+          </div>
+        `;
+      }
+
+      box.innerHTML = `
+        <div class="ranking-section">
+          <div class="ranking-header">
+            <div>
+              <div class="ranking-title">📊 Ranking de TGs más utilizados (Top 5 por TimeSlot)</div>
+              <div class="ranking-sub">Estadística persistente acumulada (visible solo con clave)</div>
+            </div>
+            <button type="button" class="btn btn-chip" onclick="actualizarRanking(true)">🔄 Actualizar</button>
+          </div>
+          <div class="ranking-grid">
+            ${renderSlotRanking("TS1", ts1)}
+            ${renderSlotRanking("TS2", ts2)}
+          </div>
+        </div>
+      `;
+    }
+
+    async function actualizarRanking(forzar) {
+      if (rankingCargando) return;
+      const ahoraMs = Date.now();
+      if (!forzar && (ahoraMs - ultimoFetchRanking) < 30000) {
+        return;
+      }
+      rankingCargando = true;
+      ultimoFetchRanking = ahoraMs;
+      try {
+        const r = await fetch("/api/control/ranking", { cache: "no-store" });
+        if (r.status === 401 || r.status === 400) {
+          rankingCache = null;
+          rankingRenderHash = "";
+          const rb = document.getElementById("ranking-body");
+          if (rb) rb.innerHTML = "";
+          return;
+        }
+        if (!r.ok) return;
+        const datos = await r.json();
+        if (datos && datos.ok) {
+          rankingCache = datos;
+          if (forzar) rankingRenderHash = "";
+          const ahoraSrv = (ultimoLiveData && ultimoLiveData.ahora) || Math.floor(Date.now() / 1000);
+          renderRanking(datos, ahoraSrv);
+        }
+      } catch (e) {
+      } finally {
+        rankingCargando = false;
+      }
+    }
+
     function renderPanelControl(data) {
       const wrapper = document.getElementById("ctrl-wrapper");
       const ctrl = data.control;
-      if (!ctrl || !ctrl.habilitado) {
+      const puedeAdmin = Boolean(ctrl && (ctrl.admin_habilitado || ctrl.habilitado));
+      if (!puedeAdmin) {
         wrapper.style.display = "none";
+        rankingCache = null;
+        rankingRenderHash = "";
+        const rb = document.getElementById("ranking-body");
+        if (rb) rb.innerHTML = "";
         return;
       }
       wrapper.style.display = "block";
 
+      const titleEl = document.getElementById("ctrl-title");
       const sub = document.getElementById("ctrl-subtitle");
-      const tiempoTxt = ctrl.tiempo_minutos > 0
-        ? `Desconexión automática tras ${ctrl.tiempo_minutos} min de inactividad`
-        : "Sin desconexión automática por tiempo";
-      sub.textContent = `${tiempoTxt} · Ranuras habilitadas: ${ctrl.slots_permitidos.map(s => "TS" + s).join(" y ")}`;
+      if (ctrl.habilitado) {
+        if (titleEl) titleEl.textContent = "🎛️ Control de Talkgroups por TimeSlot";
+        const tiempoTxt = ctrl.tiempo_minutos > 0
+          ? `Desconexión automática tras ${ctrl.tiempo_minutos} min de inactividad`
+          : "Sin desconexión automática por tiempo";
+        sub.textContent = `${tiempoTxt} · Ranuras habilitadas: ${ctrl.slots_permitidos.map(s => "TS" + s).join(" y ")}`;
+      } else {
+        if (titleEl) titleEl.textContent = "🔐 Panel de Administrador";
+        sub.textContent = "Acceso protegido con clave · Ranking Top 5 de TGs por TimeSlot";
+      }
+
+      if (ctrl.autenticado) {
+        if (!rankingCache) {
+          actualizarRanking(true);
+        } else {
+          actualizarRanking(false);
+          renderRanking(rankingCache, data.ahora || Math.floor(Date.now() / 1000));
+        }
+      } else {
+        rankingCache = null;
+        rankingRenderHash = "";
+        ultimoFetchRanking = 0;
+        const rb = document.getElementById("ranking-body");
+        if (rb) rb.innerHTML = "";
+      }
 
       const slotsSummary = (data.slots || []).map(s => `${s.rep_id}:${s.slot}:${s.tg}:${s.estado}:${s.es_protegido}:${s.control_web}`).join("|");
-      const nuevoHash = `${ctrl.autenticado}|${ctrl.slots_permitidos.join(",")}|${ctrl.tgs_rapidos.join(",")}|${slotsSummary}`;
+      const nuevoHash = `${ctrl.habilitado}|${ctrl.autenticado}|${ctrl.slots_permitidos.join(",")}|${ctrl.tgs_rapidos.join(",")}|${slotsSummary}`;
       if (nuevoHash === controlRenderHash) {
         return;
       }
@@ -836,7 +1105,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       if (!ctrl.autenticado) {
         authArea.innerHTML = `
           <form class="ctrl-auth-form" onsubmit="iniciarSesionAdmin(event)">
-            <input id="admin-pw-input" class="ctrl-input" type="password" placeholder="Clave de control..." autocomplete="current-password" />
+            <input id="admin-pw-input" class="ctrl-input" type="password" placeholder="Clave de administrador..." autocomplete="current-password" />
             <button type="submit" class="btn btn-primary">🔓 Desbloquear</button>
           </form>
         `;
@@ -845,8 +1114,13 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       }
 
       authArea.innerHTML = `
-        <button type="button" class="btn btn-ghost" onclick="cerrarSesionAdmin()">🔒 Bloquear control</button>
+        <button type="button" class="btn btn-ghost" onclick="cerrarSesionAdmin()">${ctrl.habilitado ? "🔒 Bloquear control" : "🔒 Bloquear panel"}</button>
       `;
+
+      if (!ctrl.habilitado) {
+        bodyArea.innerHTML = "";
+        return;
+      }
 
       const slotsFiltrados = (data.slots || []).filter(s => ctrl.slots_permitidos.includes(s.slot));
       if (slotsFiltrados.length === 0) {
@@ -1027,6 +1301,7 @@ def api_live():
     ctrl = obtener_config_control()
     datos["control"] = {
         "habilitado": ctrl["habilitado"],
+        "admin_habilitado": ctrl["admin_habilitado"],
         "autenticado": es_admin_autenticado(),
         "slots_permitidos": ctrl["slots"],
         "tiempo_minutos": ctrl["tiempo_minutos"],
@@ -1045,8 +1320,8 @@ def api_historico():
 @app.route("/api/control/login", methods=["POST"])
 def api_control_login():
     ctrl = obtener_config_control()
-    if not ctrl["habilitado"]:
-        return jsonify({"ok": False, "error": "Control remoto no configurado en config.py."}), 400
+    if not ctrl["admin_habilitado"]:
+        return jsonify({"ok": False, "error": "Acceso protegido no configurado en config.py."}), 400
 
     body = request.get_json(silent=True) or {}
     pw = str(body.get("password") or "")
@@ -1060,6 +1335,24 @@ def api_control_login():
 def api_control_logout():
     session.pop("admin_ok", None)
     return jsonify({"ok": True})
+
+
+@app.route("/api/control/ranking")
+def api_control_ranking():
+    ctrl = obtener_config_control()
+    if not ctrl["admin_habilitado"]:
+        resp = jsonify({"ok": False, "error": "Sección protegida no configurada en config.py."})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 400
+    if not es_admin_autenticado():
+        resp = jsonify({"ok": False, "error": "Sesión no autorizada. Desbloqueá el panel primero."})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 401
+
+    datos = db.obtener_ranking_tg(limite=5)
+    resp = jsonify({"ok": True, **datos})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/control/conectar", methods=["POST"])
