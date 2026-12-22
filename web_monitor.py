@@ -302,7 +302,34 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       background: rgba(239, 68, 68, 0.25); padding: 4px 8px; border-radius: 6px;
     }
 
-    .tg-info { font-size: 0.98rem; font-weight: 600; margin-bottom: 10px; color: #f8fafc; }
+    .tg-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .tg-info { font-size: 0.98rem; font-weight: 600; color: #f8fafc; }
+    .btn-hoseline {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      text-decoration: none;
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 7px;
+      padding: 4px 10px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      white-space: nowrap;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn-hoseline:hover {
+      background: rgba(56, 189, 248, 0.24);
+      border-color: var(--accent);
+    }
     .tg-empty { font-size: 0.9rem; color: var(--muted); padding: 10px 0; }
     .linked-idle {
       font-size: 0.84rem;
@@ -759,8 +786,16 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       if (item.estado === "LIBRE" && !item.tx_activo) {
         bodyHtml = `<div class="tg-empty">Canal libre, sin actividad reciente.</div>`;
       } else {
-        const tgLabel = item.tg
-          ? `📢 TG ${esc(item.tg)}${item.tg_nombre ? " — " + esc(item.tg_nombre) : ""}`
+        const tgNum = parseInt(item.tg, 10);
+        const tgLabel = tgNum > 0
+          ? `📢 TG ${esc(tgNum)}${item.tg_nombre ? " — " + esc(item.tg_nombre) : ""}`
+          : "";
+        const puedeHoseline = Number.isInteger(tgNum) && tgNum > 0 && tgNum !== 4000 && item.tg_tipo !== "LOCAL";
+        const hoselineUrl = puedeHoseline
+          ? `https://hose.brandmeister.network/?subscribe=${encodeURIComponent(tgNum)}`
+          : "";
+        const hoselineBtnHtml = puedeHoseline
+          ? `<a class="btn-hoseline" href="${esc(hoselineUrl)}" target="_blank" rel="noopener noreferrer" title="Abrir TG ${tgNum} en BrandMeister Hoseline">🎧 Escuchar</a>`
           : "";
 
         let ctrlTimerHtml = "";
@@ -800,7 +835,10 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         }
 
         bodyHtml = `
-          <div class="tg-info">${tgLabel}</div>
+          <div class="tg-row">
+            <div class="tg-info">${tgLabel}</div>
+            ${hoselineBtnHtml}
+          </div>
           ${ctrlTimerHtml}
           ${ruedaHtml}
           <div class="card-foot">
